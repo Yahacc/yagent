@@ -1,7 +1,10 @@
 node_modules/
 dist/
+/data/
 coverage/
 out/
 *.log
+*.tsbuildinfo
 .env*
 !.env.example
+.alma-snapshots
