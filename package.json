@@ -1,0 +1,29 @@
+{
+  "name": "yagent",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.19.0" },
+  "scripts": {
+    "dev": "node --env-file-if-exists=.env --watch server/index.ts",
+    "dev:web": "vite --host 127.0.0.1",
+    "check": "tsc --noEmit",
+    "build": "pnpm check && vite build",
+    "start": "node --env-file-if-exists=.env server/index.ts --serve"
+  },
+  "dependencies": {
+    "@assistant-ui/react": "0.15.25",
+    "@earendil-works/pi-agent-core": "1.7.0",
+    "@earendil-works/pi-ai": "1.7.0",
+    "fastify": "5.12.5",
+    "react": "19.2.6",
+    "react-dom": "19.2.6"
+  },
+  "devDependencies": {
+    "@types/node": "22.19.19",
+    "@types/react": "19.2.14",
+    "@types/react-dom": "19.2.3",
+    "typescript": "5.9.3",
+    "vite": "7.3.6"
+  }
+}
+
