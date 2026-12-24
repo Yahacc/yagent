@@ -2,21 +2,27 @@ import { AssistantRuntimeProvider, MessagePrimitive, ThreadPrimitive, useExterna
 import type { ThreadMessageLike } from "@assistant-ui/react"
 import { useEffect, useRef, useState } from "react"
 import { createRoot } from "react-dom/client"
-import { MAX_INPUT_LENGTH } from "../shared.ts"
-import type { ChatEvent, ReplyFileResponse, Turn } from "../shared.ts"
+import { MAX_INPUT_LENGTH } from "../contracts/index.ts"
+import type { ProductError, RunView, SessionView, StreamPart } from "../contracts/index.ts"
 import "./style.css"
+
+const sessionKey = "yagent.harness.session"
+const sessionUrl = (sessionId: string) => "/api/sessions/" + sessionId
+const convertMessage = (message: ThreadMessageLike) => message
 
 async function request(path: string, options?: RequestInit) {
   const response = await fetch(path, options)
   if (!response.ok) {
-    const body: { error?: string } = await response.json()
-    throw new Error(body.error || "对话服务请求失败。")
+    const body: Partial<ProductError> = await response.json()
+    throw new Error(body.message || "请求失败，请重试。")
   }
   return response
 }
 
-/** 逐帧读取对话事件，网络结束时由调用方检查是否收到终态。 */
-async function* readEvents(body: ReadableStream<Uint8Array>) {
+const jsonPost = (body: object): RequestInit => ({ method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
+
+/** 读取 AI SDK SSE，正文增量与产品终态分别处理。 */
+async function* readParts(body: ReadableStream<Uint8Array>) {
   const reader = body.getReader()
   const decoder = new TextDecoder()
   let buffer = ""
@@ -25,195 +31,189 @@ async function* readEvents(body: ReadableStream<Uint8Array>) {
       const { value, done } = await reader.read()
       if (done) return
       buffer += decoder.decode(value, { stream: true })
-      let end = buffer.indexOf("\n\n")
-      while (end >= 0) {
-        const frame = buffer.slice(0, end)
-        buffer = buffer.slice(end + 2)
-        if (frame.startsWith("data: ")) yield JSON.parse(frame.slice(6)) as ChatEvent
-        end = buffer.indexOf("\n\n")
+      let end = /\r?\n\r?\n/.exec(buffer)
+      while (end) {
+        const data = buffer.slice(0, end.index).split(/\r?\n/).filter((line) => line.startsWith("data:"))
+          .map((line) => line.slice(5).replace(/^ /, "")).join("\n")
+        buffer = buffer.slice(end.index + end[0].length)
+        if (data === "[DONE]") return
+        if (data) yield JSON.parse(data) as StreamPart
+        end = /\r?\n\r?\n/.exec(buffer)
       }
     }
-  } finally {
-    await reader.cancel()
-  }
+  } finally { await reader.cancel() }
 }
 
-const convertMessage = (message: ThreadMessageLike) => message
-
-function ReplyFileButton({ turnId }: { /** 已保存完整回复所属的轮次 ID。 */ turnId: string }) {
-  const [writing, setWriting] = useState(false)
-  const [path, setPath] = useState("")
-  const [error, setError] = useState("")
-  const writeLock = useRef(false)
-
-  async function writeFile() {
-    if (writeLock.current) return
-    writeLock.current = true
-    setWriting(true)
-    setPath("")
-    setError("")
-    try {
-      const response = await request("/api/chat/" + turnId + "/file", { method: "POST" })
-      const result = await response.json() as ReplyFileResponse
-      setPath(result.path)
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "文件写入未确认，请重试。")
-    } finally {
-      writeLock.current = false
-      setWriting(false)
-    }
-  }
-
-  return <div className="reply-file">
-    <button type="button" disabled={writing} onClick={() => void writeFile()}>
-      {writing ? "正在写入…" : "写入新文件"}
-    </button>
-    {path && <p role="status">已写入 <code>{path}</code></p>}
-    {error && <p className="error" role="alert">{error}</p>}
-  </div>
+/** 未确认是否被服务端接受的原始提交。 */
+interface Pending {
+  /** 同一任务重试时保留的 UUID。 */ requestId: string
+  /** 不能随输入框编辑改变的正文。 */ input: string
 }
+
+const pendingKey = (sessionId: string) => "yagent.harness.pending." + sessionId
 
 function App() {
-  const [turns, setTurns] = useState<Turn[]>([])
+  const [sessionId, setSessionId] = useState(() => localStorage.getItem(sessionKey) || "")
+  const [runs, setRuns] = useState<RunView[]>([])
   const [draft, setDraft] = useState("")
   const [streamText, setStreamText] = useState("")
   const [submitting, setSubmitting] = useState(false)
   const [stopping, setStopping] = useState(false)
-  const [loaded, setLoaded] = useState(false)
+  const [loading, setLoading] = useState(false)
+  const [ready, setReady] = useState(false)
   const [reload, setReload] = useState(0)
-  const [error, setError] = useState("")
-  const submitLock = useRef(false)
-  const inputRef = useRef<HTMLTextAreaElement>(null)
-  const latest = turns.at(-1)
-  const running = latest?.status === "running"
+  const [notice, setNotice] = useState("")
+  const [pending, setPending] = useState<Pending | undefined>()
+  const lock = useRef(false)
+  const latest = runs.at(-1)
+  const running = latest?.result.status === "running"
   const busy = submitting || running
 
   useEffect(() => {
-    if (submitting) return
+    if (!sessionId || submitting) return
     const controller = new AbortController()
     let timer: ReturnType<typeof setTimeout> | undefined
-    async function refresh() {
+    async function readSession() {
       try {
-        const response = await request("/api/chat", { signal: controller.signal })
-        const history = await response.json() as Turn[]
-        if (controller.signal.aborted || submitLock.current) return
-        setTurns(history)
-        setLoaded(true)
-        if (history.at(-1)?.status === "running") timer = setTimeout(refresh, 1000)
-      } catch {
-        if (!controller.signal.aborted) setError("会话读取失败，请重试。")
+        const response = await request(sessionUrl(sessionId), { signal: controller.signal })
+        const view: { session: SessionView; runs: RunView[] } = await response.json()
+        if (controller.signal.aborted || lock.current) return
+        setRuns(view.runs)
+        const saved = localStorage.getItem(pendingKey(sessionId))
+        const attempt = saved ? JSON.parse(saved) as Pending : undefined
+        const accepted = attempt && view.runs.some((run) => run.requestId === attempt.requestId)
+        if (accepted) {
+          localStorage.removeItem(pendingKey(sessionId))
+          setDraft((value) => value.trim() === attempt.input ? "" : value)
+        }
+        setPending(accepted ? undefined : attempt)
+        if (attempt && !accepted) setDraft(attempt.input)
+        setReady(true)
+        if (view.runs.at(-1)?.result.status === "running") timer = setTimeout(readSession, 1000)
+        else setStopping(false)
+      } catch (error) {
+        if (!controller.signal.aborted) setNotice(error instanceof Error ? error.message : "无法确认会话状态。")
       }
     }
-    void refresh()
-    return () => {
-      controller.abort()
-      clearTimeout(timer)
-    }
-  }, [reload, submitting])
+    void readSession()
+    return () => { controller.abort(); clearTimeout(timer) }
+  }, [sessionId, reload, submitting])
 
-  function updateTurn(turn: Turn) {
-    setTurns((history) => history.some((item) => item.id === turn.id)
-      ? history.map((item) => item.id === turn.id ? turn : item)
-      : [...history, turn])
+  async function newSession() {
+    if (busy || lock.current) return
+    lock.current = true
+    setLoading(true)
+    setNotice("")
+    try {
+      const response = await request("/api/sessions", jsonPost({}))
+      const session: SessionView = await response.json()
+      localStorage.setItem(sessionKey, session.id)
+      setRuns([])
+      setPending(undefined)
+      setDraft("")
+      setReady(false)
+      setSessionId(session.id)
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "创建会话失败。")
+    } finally { lock.current = false; setLoading(false) }
+  }
+
+  function updateRun(run: RunView) {
+    setRuns((history) => history.some((item) => item.id === run.id)
+      ? history.map((item) => item.id === run.id ? run : item) : [...history, run])
   }
 
   async function send() {
-    const input = draft.trim()
-    if (!input || input.length > MAX_INPUT_LENGTH || busy || submitLock.current) return
-    submitLock.current = true
+    const input = pending?.input ?? draft.trim()
+    if (!ready || !input || input.length > MAX_INPUT_LENGTH || busy || lock.current) return
+    const attempt = pending ?? { requestId: crypto.randomUUID(), input }
+    lock.current = true
     setSubmitting(true)
-    setError("")
-    let ended = false
+    setNotice("")
+    const clearPending = () => { localStorage.removeItem(pendingKey(sessionId)); setPending(undefined) }
+    const markAccepted = (run: RunView) => {
+      updateRun(run)
+      clearPending()
+      setDraft("")
+    }
     try {
-      const response = await request("/api/chat", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ input }),
-      })
-      if (!response.body) throw new Error("未收到对话数据。")
-      for await (const event of readEvents(response.body)) {
-        if (event.type === "delta") {
-          setStreamText((text) => text + event.text)
-        } else {
-          updateTurn(event.turn)
-          if (event.type === "start") setDraft("")
-          if (event.type === "end") ended = true
-        }
+      localStorage.setItem(pendingKey(sessionId), JSON.stringify(attempt))
+      setPending(attempt)
+      const response = await fetch(sessionUrl(sessionId) + "/runs", jsonPost(attempt))
+      if (!response.ok) {
+        const error: Partial<ProductError> = await response.json()
+        if (error.code && error.code !== "STORAGE_UNAVAILABLE") clearPending()
+        throw new Error(error.message || "任务未能启动。")
       }
-      if (!ended) throw new Error("连接已断开，正在重新读取本轮状态。")
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "发送失败，请重试。")
+      if (response.headers.get("content-type")?.startsWith("application/json")) {
+        markAccepted(await response.json() as RunView)
+        return
+      }
+      if (response.headers.get("x-vercel-ai-ui-message-stream") !== "v1" || !response.body) throw new Error("未收到有效的任务流。")
+      let ended = false
+      for await (const part of readParts(response.body)) {
+        if (part.type === "text-start") setStreamText("")
+        if (part.type === "text-delta") setStreamText((text) => text + part.delta)
+        if (part.type === "data-yagent-run-started") markAccepted(part.data.run)
+        if (part.type === "data-yagent-run-ended") { markAccepted(part.data.run); ended = true }
+        if (part.type === "error") throw new Error(part.errorText)
+      }
+      if (!ended) throw new Error("未收到运行终态，正在重新读取会话。")
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "请求结果未确认，请刷新记录。")
     } finally {
       setStreamText("")
-      submitLock.current = false
+      lock.current = false
       setSubmitting(false)
-      inputRef.current?.focus()
     }
   }
 
   async function stop() {
-    if (!running || !latest || stopping) return
+    if (!latest || !running || stopping) return
     setStopping(true)
-    try {
-      await request("/api/chat/" + latest.id + "/cancel", { method: "POST" })
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "停止请求失败。")
-    } finally {
+    try { await request(sessionUrl(sessionId) + `/runs/${latest.id}/cancel`, { method: "POST" }) }
+    catch (error) {
       setStopping(false)
-      setReload((value) => value + 1)
-    }
+      setNotice(error instanceof Error ? error.message : "停止请求失败。")
+    } finally { setReload((value) => value + 1) }
   }
 
-  const messages = turns.flatMap((turn): ThreadMessageLike[] => {
-    const reply = turn.reply
-      || (turn.status === "running" ? (streamText || "正在生成…") : "")
-      || (turn.status === "cancelled" ? "已停止生成。" : "")
-      || (turn.status === "interrupted" ? "服务重启，本轮回复已中断。" : "")
-      || turn.error
-    const user: ThreadMessageLike = { id: turn.id, role: "user", content: turn.input }
-    return reply ? [user, {
-      id: turn.id + "-reply",
-      role: "assistant",
-      content: reply,
-      metadata: { custom: turn.status === "completed" && turn.reply ? { turnId: turn.id } : {} },
-    }] : [user]
+  const messages = runs.flatMap((run): ThreadMessageLike[] => {
+    const result = run.result
+    const text = result.status === "completed" ? result.reply : result.status === "failed" ? result.error.message
+      : result.status === "cancelled" ? "任务已停止。" : result.status === "interrupted" ? "任务已中断。" : streamText || "正在运行…"
+    return [{ id: run.id, role: "user", content: run.input }, { id: run.id + "-reply", role: "assistant", content: text }]
   })
-  const runtime = useExternalStoreRuntime({
-    messages,
-    convertMessage,
-    isRunning: busy,
-    onNew: send,
-    onCancel: stop,
-  })
+  const runtime = useExternalStoreRuntime({ messages, convertMessage, isRunning: busy, onNew: send, onCancel: stop })
 
   return <AssistantRuntimeProvider runtime={runtime}>
     <ThreadPrimitive.Root className="chat">
-      <header><h1>yagent</h1></header>
+      <header><h1>yagent</h1><button type="button" onClick={() => void newSession()} disabled={busy || loading}>新建会话</button></header>
       <ThreadPrimitive.Viewport className="history" aria-label="对话记录">
-        {loaded && turns.length === 0 && <p className="empty">想聊点什么？</p>}
-        <ThreadPrimitive.Messages>{({ message }) => <MessagePrimitive.Root className={"message " + message.role}>
-          <MessagePrimitive.Parts />
-          {message.role === "assistant" && typeof message.metadata.custom.turnId === "string"
-            && <ReplyFileButton turnId={message.metadata.custom.turnId} />}
-        </MessagePrimitive.Root>}</ThreadPrimitive.Messages>
+        {!runs.length && <p className="empty">{ready ? "试试：把下面的内容写入 notes.md。" : sessionId ? "正在读取会话…" : "新建会话后开始。"}</p>}
+        <ThreadPrimitive.Messages>{({ message }) => {
+          const run = message.role === "assistant" ? runs.find(({ id }) => id + "-reply" === message.id) : undefined
+          return <MessagePrimitive.Root className={"message " + message.role}>
+            <MessagePrimitive.Parts />
+            {run?.result.status === "completed" && run.result.delivery.artifacts.length > 0 && <div className="reply-file">
+              {run.result.delivery.artifacts.map((artifact) => <a key={artifact.id} download={artifact.name}
+                href={sessionUrl(sessionId) + "/artifacts/" + artifact.id}>{artifact.name}</a>)}
+            </div>}
+          </MessagePrimitive.Root>
+        }}</ThreadPrimitive.Messages>
       </ThreadPrimitive.Viewport>
       <form className="composer" onSubmit={(event) => { event.preventDefault(); void send() }}>
-        {error && <div className="error" role="alert">
-          {error}{" "}
-          <button type="button" onClick={() => { setError(""); setReload((value) => value + 1) }}>刷新记录</button>
-        </div>}
-        <label htmlFor="prompt" className="visually-hidden">提问</label>
-        <textarea id="prompt" ref={inputRef} rows={3} maxLength={MAX_INPUT_LENGTH} readOnly={submitting}
-          placeholder="输入你的问题" value={draft} onChange={(event) => setDraft(event.target.value)} />
-        {busy
-          ? <button type="button" disabled={!running || stopping} onClick={() => void stop()}>
-            {stopping ? "正在停止…" : "停止生成"}
-          </button>
-          : <button type="submit" disabled={!loaded || !draft.trim()}>发送</button>}
+        {notice && <div className="error" role="alert">{notice}{" "}<button type="button" onClick={() => {
+          setNotice(""); setReload((value) => value + 1)
+        }}>刷新会话</button></div>}
+        <label htmlFor="prompt" className="visually-hidden">任务</label>
+        <textarea id="prompt" rows={3} maxLength={MAX_INPUT_LENGTH} readOnly={submitting || !!pending}
+          disabled={!ready} placeholder="输入任务" value={draft} onChange={(event) => setDraft(event.target.value)} />
+        {busy ? <button type="button" disabled={!running || stopping} onClick={() => void stop()}>{stopping ? "正在停止…" : "停止任务"}</button>
+          : <button type="submit" disabled={!ready || loading || !draft.trim()}>{pending ? "重试原任务" : "发送"}</button>}
       </form>
     </ThreadPrimitive.Root>
   </AssistantRuntimeProvider>
 }
 
 createRoot(document.getElementById("root")!).render(<App />)
-

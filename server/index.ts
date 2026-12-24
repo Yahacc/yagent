@@ -1,276 +1,106 @@
-import { randomUUID } from "node:crypto"
-import { link, lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
+import { readFile } from "node:fs/promises"
 import { resolve } from "node:path"
-import type { AssistantMessage, Model } from "@earendil-works/pi-ai"
+import type { Model } from "@earendil-works/pi-ai"
 import Fastify from "fastify"
-import { MAX_INPUT_LENGTH } from "../shared.ts"
-import type { ChatEvent, ReplyFileResponse, Turn } from "../shared.ts"
+import { MAX_INPUT_LENGTH } from "../contracts/index.ts"
+import type { StreamPart } from "../contracts/index.ts"
+import { createHarness } from "./harness.ts"
 import { createPiAgentSession } from "./pi-runtime.ts"
+import { digest, openLocalStorage, Rejection } from "./storage-local.ts"
 
-const app = Fastify({
-  logger: true,
-  bodyLimit: 64 * 1024,
-  ajv: { customOptions: { coerceTypes: false } },
-})
-const dataDir = resolve("data")
-const sessionFile = resolve(dataDir, "chat.json")
+const app = Fastify({ logger: true, bodyLimit: 64 * 1024, ajv: { customOptions: { coerceTypes: false, removeAdditional: false } } })
+const root = resolve("data", "harness")
 const modelId = process.env.YAGENT_MODEL || "gpt-4.1-mini"
 const apiKey = process.env.YAGENT_API_KEY
 const model: Model<"openai-completions"> = {
-  id: modelId,
-  name: modelId,
-  provider: "openai",
-  api: "openai-completions",
+  id: modelId, name: modelId, provider: "openai", api: "openai-completions",
   baseUrl: process.env.YAGENT_BASE_URL || "https://api.openai.com/v1",
-  reasoning: false,
-  input: ["text"],
-  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-  contextWindow: 32_768,
-  maxTokens: 2048,
+  reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  contextWindow: 32_768, maxTokens: 2048,
 }
-
-async function save(turns: Turn[]) {
-  await mkdir(dataDir, { recursive: true })
-  const temp = resolve(dataDir, randomUUID() + ".tmp")
-  try {
-    await writeFile(temp, JSON.stringify(turns), { flag: "wx", flush: true })
-    await rename(temp, sessionFile)
-  } catch (error) {
-    await rm(temp, { force: true })
-    throw error
-  }
-}
-
-const saved = await readFile(sessionFile, "utf8").catch((error: NodeJS.ErrnoException) => {
-  if (error.code === "ENOENT") return "[]"
-  throw error
-})
-let turns = JSON.parse(saved) as Turn[]
-if (turns.some((turn) => turn.status === "running")) {
-  turns = turns.map((turn) => turn.status === "running" ? { ...turn, status: "interrupted" } : turn)
-  await save(turns)
-}
-
-/** 已完成的纯文本回复在下次请求中还原为 PI 消息。历史消息无需计费统计。 */
-const pastAssistant = (reply: string): AssistantMessage => ({
-  role: "assistant",
-  content: [{ type: "text", text: reply }],
-  api: model.api,
-  provider: model.provider,
-  model: model.id,
-  stopReason: "stop",
-  timestamp: 0,
-  usage: {
-    input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-  },
-})
-
-/** 当前运行的 ID。首次落盘前占位，终态落盘后释放。 */
-let activeId: string | undefined
-/** 本轮取消函数。终态裁决后立即清除。 */
-let cancelActive: (() => void) | undefined
+const store = await openLocalStorage(root)
+const log = (error: unknown) => app.log.error({ err: error }, "Harness 执行异常")
+const harness = createHarness(store, digest(JSON.stringify(model)), apiKey ? async (session, run, write, signal, text) => {
+  const runtime = await createPiAgentSession(model, apiKey, session.snapshot, root, session.id, session.checkpoint, write)
+  return runtime.run(run.input, signal, text)
+} : undefined, log)
+app.addHook("onClose", () => store.close())
 
 app.addHook("onRequest", async (request, reply) => {
-  const host = request.headers.host
-  const origin = request.headers.origin
-  if (!host || !/^(localhost|127\.0\.0\.1)(:\d+)?$/.test(host) || (origin && origin !== "http://" + host)) {
-    return reply.code(403).send({ error: "仅允许本机同源访问。" })
+  const { host, origin, "sec-fetch-site": fetchSite } = request.headers
+  if (!host || !/^(localhost|127\.0\.0\.1)(:\d+)?$/.test(host)
+    || (origin && origin !== "http://" + host) || fetchSite === "cross-site") {
+    return reply.code(403).send({ code: "FORBIDDEN", message: "仅允许本机同源访问。" })
   }
 })
-
-app.get("/api/chat", async (_request, reply) => reply.header("Cache-Control", "no-store").send(turns))
-app.post<{ Params: { id: string }; Body: unknown }>("/api/chat/:id/file", async (request, reply) => {
-  const { id } = request.params
-  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id)) {
-    return reply.code(400).send({ error: "回复 ID 格式无效。" })
+app.addHook("onSend", async (_request, reply) => { reply.header("Cache-Control", "no-store") })
+app.setErrorHandler((error, request, reply) => {
+  if (error instanceof Rejection) return reply.code(error.status).send({ code: error.code, message: error.message })
+  if (error instanceof Error && "statusCode" in error && typeof error.statusCode === "number" && error.statusCode < 500) {
+    return reply.code(error.statusCode).send({ code: "INVALID_INPUT", message: "请求内容无效。" })
   }
-  if (request.body !== undefined) return reply.code(400).send({ error: "写入请求不接受请求体。" })
-
-  const turn = turns.find((item) => item.id === id)
-  if (!turn) return reply.code(404).send({ error: "找不到这条回复。" })
-  if (turn.status !== "completed" || turn.reply === undefined) {
-    return reply.code(409).send({ error: "只有已完成并保存的回复可以写入文件。" })
-  }
-
-  const fileDirectory = resolve(dataDir, "replies")
-  const filePath = resolve(fileDirectory, id + ".txt")
-  const response: ReplyFileResponse = { path: "data/replies/" + id + ".txt" }
-  const content = Buffer.from(turn.reply, "utf8")
-  const checkTarget = async (): Promise<"missing" | "matching" | "conflict"> => {
-    try {
-      const info = await lstat(filePath)
-      if (!info.isFile()) return "conflict"
-      return (await readFile(filePath)).equals(content) ? "matching" : "conflict"
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return "missing"
-      throw error
-    }
-  }
-
-  try {
-    await mkdir(fileDirectory, { recursive: true })
-    const directoryInfo = await lstat(fileDirectory)
-    if (!directoryInfo.isDirectory()) {
-      return reply.code(503).send({ error: "回复文件目录不可用，未写入文件。" })
-    }
-    const existing = await checkTarget()
-    if (existing === "matching") return reply.code(200).send(response)
-    if (existing === "conflict") return reply.code(409).send({ error: "目标文件已存在且内容不同，未覆盖原文件。" })
-
-    const tempPath = resolve(fileDirectory, "." + id + "." + randomUUID() + ".tmp")
-    try {
-      await writeFile(tempPath, content, { flag: "wx", flush: true })
-      try {
-        // 硬链接原子发布完整正文，目标已存在时由文件系统拒绝覆盖。
-        await link(tempPath, filePath)
-        return reply.code(201).send(response)
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
-        if (await checkTarget() === "matching") return reply.code(200).send(response)
-        return reply.code(409).send({ error: "目标文件已存在且内容不同，未覆盖原文件。" })
-      }
-    } finally {
-      await rm(tempPath, { force: true }).catch((error: unknown) => {
-        request.log.warn({ err: error, runId: id }, "清理临时回复文件失败")
-      })
-    }
-  } catch (error) {
-    request.log.error({ err: error, runId: id }, "写入回复文件失败")
-    return reply.code(503).send({ error: "文件写入状态未确认，可对同一回复重试。" })
-  }
+  request.log.error({ err: error }, "处理请求失败")
+  return reply.code(503).send({ code: "STORAGE_UNAVAILABLE", message: "本地记录暂不可用。" })
 })
-app.post<{ Params: { id: string } }>("/api/chat/:id/cancel", async (request, reply) => {
-  if (request.params.id !== activeId || !cancelActive) {
-    return reply.code(409).send({ error: "本轮已结束或正在保存结果。" })
-  }
-  cancelActive()
+
+const uuid = { type: "string", pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$" } as const
+const object = (properties: Record<string, object>) => ({ type: "object", properties, required: Object.keys(properties), additionalProperties: false })
+app.post("/api/sessions", { schema: { body: object({}) } }, (_request, reply) => reply.code(201).send(harness.createSession()))
+app.get<{ Params: { sessionId: string } }>("/api/sessions/:sessionId", { schema: { params: object({ sessionId: uuid }) } },
+  (request) => harness.getSession(request.params.sessionId))
+app.post<{ Params: { sessionId: string; runId: string } }>("/api/sessions/:sessionId/runs/:runId/cancel", {
+  schema: { params: object({ sessionId: uuid, runId: uuid }) },
+}, (request, reply) => {
+  if (request.body !== undefined) throw new Rejection(400, "INVALID_INPUT", "停止请求不接受请求体。")
+  harness.stop(request.params.sessionId, request.params.runId)
   return reply.code(202).send()
 })
-
-app.post<{ Body: { input: string } }>("/api/chat", {
-  schema: {
-    body: {
-      type: "object",
-      required: ["input"],
-      properties: { input: { type: "string", maxLength: MAX_INPUT_LENGTH } },
-    },
-  },
-  attachValidation: true,
+app.get<{ Params: { sessionId: string; artifactId: string } }>("/api/sessions/:sessionId/artifacts/:artifactId", {
+  schema: { params: object({ sessionId: uuid, artifactId: uuid }) },
 }, async (request, reply) => {
-  const input = request.validationError ? undefined : request.body.input.trim()
-  if (!input || input.length > MAX_INPUT_LENGTH) {
-    return reply.code(400).send({ error: "请输入 1 至 8000 个字符。" })
+  const { ref, bytes } = await harness.readArtifact(request.params.sessionId, request.params.artifactId)
+  return reply.header("Content-Disposition", `attachment; filename="${ref.name}"`).header("X-Content-Type-Options", "nosniff")
+    .type("text/markdown; charset=utf-8").send(bytes)
+})
+app.post<{ Params: { sessionId: string }; Body: { requestId: string; input: string } }>("/api/sessions/:sessionId/runs", {
+  schema: { params: object({ sessionId: uuid }), body: object({ requestId: uuid, input: { type: "string" } }) },
+}, async (request, reply) => {
+  const input = request.body.input.trim()
+  if (!input || input.length > MAX_INPUT_LENGTH) throw new Rejection(400, "INVALID_INPUT", "请输入 1 至 8000 个字符。")
+  const accepted = harness.accept(request.params.sessionId, request.body.requestId, input)
+  if (accepted.existing) return reply.send(accepted.existing)
+
+  reply.hijack()
+  const raw = reply.raw
+  const onClose = () => { if (!raw.writableFinished) accepted.disconnect() }
+  raw.once("close", onClose)
+  if (raw.destroyed) onClose()
+  let textId: string | undefined
+  let textIndex = 0
+  const send = (part: StreamPart | "[DONE]") => {
+    if (!raw.destroyed) raw.write("data: " + (typeof part === "string" ? part : JSON.stringify(part)) + "\n\n")
   }
-  if (activeId) return reply.code(409).send({ error: "当前有一轮回复正在生成。" })
-  if (!apiKey) return reply.code(503).send({ error: "请先在服务端配置 YAGENT_API_KEY。" })
-
-  const previous = turns
-  const turn: Turn = { id: randomUUID(), input, status: "running" }
-  activeId = turn.id
-  let streaming = false
-  let disconnect: (() => void) | undefined
-  let closeSession: (() => Promise<void>) | undefined
+  const closeText = () => { if (textId) { send({ type: "text-end", id: textId }); textId = undefined } }
   try {
-    const { session, close, assertHealthy } = await createPiAgentSession(
-      model,
-      apiKey,
-      { systemPrompt: "你是 yagent。按用户使用的语言回答。无法确认的事实请明确说明。" },
-      previous
-        .filter((item) => item.status === "completed" && item.reply !== undefined)
-        .slice(-8)
-        .flatMap((item) => [
-          { role: "user" as const, content: item.input, timestamp: 0 },
-          pastAssistant(item.reply!),
-        ]),
-    )
-    closeSession = close
-    const pending = [...previous, turn]
-    await save(pending)
-    turns = pending
-
-    let cancelled = false
-    const abort = () => {
-      cancelled = true
-      void session.abort().catch((error: unknown) => {
-        request.log.error({ err: error, runId: turn.id }, "停止 PI 会话失败")
-      })
-    }
-    disconnect = () => {
-      if (!reply.raw.writableFinished) abort()
-    }
-    const publish = (event: ChatEvent) => {
-      if (!reply.raw.destroyed) reply.raw.write("data: " + JSON.stringify(event) + "\n\n")
-    }
-
-    cancelActive = abort
-    reply.hijack()
-    reply.raw.on("close", disconnect)
-    streaming = true
-    if (!reply.raw.destroyed) {
-      reply.raw.writeHead(200, {
-        "Content-Type": "text/event-stream; charset=utf-8",
-        "Cache-Control": "no-cache, no-transform",
-      })
-    }
-    publish({ type: "start", turn })
-
-    let final: Turn
-    let last: AssistantMessage | undefined
-    const unsubscribe = session.subscribe((event) => {
-      // SDK 预检期间可能尚未创建活动运行，启动时补发已收到的取消。
-      // 事件回调不等待 abort Promise，避免在运行启动事件内等待 idle。
-      if (event.type === "agent_start" && cancelled) abort()
-      if (!cancelled && event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
-        publish({ type: "delta", text: event.assistantMessageEvent.delta })
-      }
-      if (event.type === "message_end" && event.message.role === "assistant") last = event.message
-    })
-    try {
-      if (reply.raw.destroyed) cancelled = true
-      if (!cancelled) await session.prompt(input, { source: "rpc", expandPromptTemplates: false })
-      assertHealthy()
-      const text = last?.role === "assistant" && last.stopReason === "stop"
-        ? last.content.map((part) => part.type === "text" ? part.text : "").join("")
-        : ""
-      if (!text.trim() && last?.role === "assistant" && last.errorMessage) {
-        request.log.warn({ runId: turn.id, reason: last.errorMessage }, "模型运行未完成")
-      }
-      final = text.trim()
-        ? { ...turn, status: "completed", reply: text }
-        : { ...turn, status: "failed", error: "模型未正常返回完整回复。" }
-    } catch (error) {
-      request.log.error({ err: error, runId: turn.id }, "模型运行失败")
-      final = { ...turn, status: "failed", error: "模型请求失败。" }
-    } finally {
-      unsubscribe()
-      // 取消与模型结束由同一次状态提交裁决。
-      cancelActive = undefined
-    }
-    if (cancelled) final = { ...turn, status: "cancelled" }
-    if (final.status === "failed") request.log.warn({ runId: turn.id }, final.error)
-    try {
-      await save([...previous, final])
-    } catch (error) {
-      request.log.error({ err: error, runId: turn.id }, "保存会话终态失败")
-      final = { ...turn, status: "failed", error: "保存回复失败，未保留本轮回复。" }
-    }
-    turns = [...previous, final]
-    publish({ type: "end", turn: final })
+    raw.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache, no-transform", "x-vercel-ai-ui-message-stream": "v1" })
+    send({ type: "start", messageId: accepted.run.id })
+    send({ type: "data-yagent-run-started", data: { run: accepted.run } })
+    const run = await accepted.execute((delta, newMessage) => {
+      if (newMessage) closeText()
+      if (!textId) { textId = String(++textIndex); send({ type: "text-start", id: textId }) }
+      send({ type: "text-delta", id: textId, delta })
+    }, send)
+    closeText()
+    send({ type: "data-yagent-run-ended", data: { run } })
+    send({ type: "finish" })
   } catch (error) {
-    request.log.error({ err: error, runId: turn.id }, "对话运行失败")
-    if (!streaming) return reply.code(500).send({ error: "启动对话失败。" })
+    log(error)
+    closeText()
+    send({ type: "error", errorText: "运行结果未确认，请刷新会话查看。" })
   } finally {
-    cancelActive = undefined
-    if (disconnect) reply.raw.removeListener("close", disconnect)
-    if (streaming && !reply.raw.destroyed) reply.raw.end()
-    try {
-      await closeSession?.()
-    } catch (error) {
-      request.log.error({ err: error, runId: turn.id }, "释放 PI 会话失败")
-    } finally {
-      activeId = undefined
-    }
+    send("[DONE]")
+    raw.removeListener("close", onClose)
+    if (!raw.destroyed) raw.end()
   }
 })
 
@@ -290,5 +120,3 @@ if (process.argv.includes("--serve")) {
 }
 
 await app.listen({ host: "127.0.0.1", port: Number(process.env.PORT || 3000) })
-
-
