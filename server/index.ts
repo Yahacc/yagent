@@ -1,12 +1,11 @@
 import { randomUUID } from "node:crypto"
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
+import { link, lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
 import { resolve } from "node:path"
-import { Agent } from "@earendil-works/pi-agent-core"
-import { streamSimple } from "@earendil-works/pi-ai/api/openai-completions"
 import type { AssistantMessage, Model } from "@earendil-works/pi-ai"
 import Fastify from "fastify"
 import { MAX_INPUT_LENGTH } from "../shared.ts"
-import type { ChatEvent, Turn } from "../shared.ts"
+import type { ChatEvent, ReplyFileResponse, Turn } from "../shared.ts"
+import { createPiAgentSession } from "./pi-runtime.ts"
 
 const app = Fastify({
   logger: true,
@@ -81,6 +80,66 @@ app.addHook("onRequest", async (request, reply) => {
 })
 
 app.get("/api/chat", async (_request, reply) => reply.header("Cache-Control", "no-store").send(turns))
+app.post<{ Params: { id: string }; Body: unknown }>("/api/chat/:id/file", async (request, reply) => {
+  const { id } = request.params
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id)) {
+    return reply.code(400).send({ error: "回复 ID 格式无效。" })
+  }
+  if (request.body !== undefined) return reply.code(400).send({ error: "写入请求不接受请求体。" })
+
+  const turn = turns.find((item) => item.id === id)
+  if (!turn) return reply.code(404).send({ error: "找不到这条回复。" })
+  if (turn.status !== "completed" || turn.reply === undefined) {
+    return reply.code(409).send({ error: "只有已完成并保存的回复可以写入文件。" })
+  }
+
+  const fileDirectory = resolve(dataDir, "replies")
+  const filePath = resolve(fileDirectory, id + ".txt")
+  const response: ReplyFileResponse = { path: "data/replies/" + id + ".txt" }
+  const content = Buffer.from(turn.reply, "utf8")
+  const checkTarget = async (): Promise<"missing" | "matching" | "conflict"> => {
+    try {
+      const info = await lstat(filePath)
+      if (!info.isFile()) return "conflict"
+      return (await readFile(filePath)).equals(content) ? "matching" : "conflict"
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return "missing"
+      throw error
+    }
+  }
+
+  try {
+    await mkdir(fileDirectory, { recursive: true })
+    const directoryInfo = await lstat(fileDirectory)
+    if (!directoryInfo.isDirectory()) {
+      return reply.code(503).send({ error: "回复文件目录不可用，未写入文件。" })
+    }
+    const existing = await checkTarget()
+    if (existing === "matching") return reply.code(200).send(response)
+    if (existing === "conflict") return reply.code(409).send({ error: "目标文件已存在且内容不同，未覆盖原文件。" })
+
+    const tempPath = resolve(fileDirectory, "." + id + "." + randomUUID() + ".tmp")
+    try {
+      await writeFile(tempPath, content, { flag: "wx", flush: true })
+      try {
+        // 硬链接原子发布完整正文，目标已存在时由文件系统拒绝覆盖。
+        await link(tempPath, filePath)
+        return reply.code(201).send(response)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
+        if (await checkTarget() === "matching") return reply.code(200).send(response)
+        return reply.code(409).send({ error: "目标文件已存在且内容不同，未覆盖原文件。" })
+      }
+    } finally {
+      await rm(tempPath, { force: true }).catch((error: unknown) => {
+        request.log.warn({ err: error, runId: id }, "清理临时回复文件失败")
+      })
+    }
+  } catch (error) {
+    request.log.error({ err: error, runId: id }, "写入回复文件失败")
+    return reply.code(503).send({ error: "文件写入状态未确认，可对同一回复重试。" })
+  }
+})
 app.post<{ Params: { id: string } }>("/api/chat/:id/cancel", async (request, reply) => {
   if (request.params.id !== activeId || !cancelActive) {
     return reply.code(409).send({ error: "本轮已结束或正在保存结果。" })
@@ -111,19 +170,21 @@ app.post<{ Body: { input: string } }>("/api/chat", {
   activeId = turn.id
   let streaming = false
   let disconnect: (() => void) | undefined
+  let closeSession: (() => Promise<void>) | undefined
   try {
-    const agent = new Agent({
-      initialState: {
-        model,
-        systemPrompt: "你是 yagent。按用户使用的语言回答。无法确认的事实请明确说明。",
-        messages: previous.filter((item) => item.status === "completed").slice(-8)
-          .flatMap((item) => [
-            { role: "user" as const, content: item.input, timestamp: 0 },
-            pastAssistant(item.reply!),
-          ]),
-      },
-      streamFn: (_model, context, options) => streamSimple(model, context, { ...options, apiKey }),
-    })
+    const { session, close, assertHealthy } = await createPiAgentSession(
+      model,
+      apiKey,
+      { systemPrompt: "你是 yagent。按用户使用的语言回答。无法确认的事实请明确说明。" },
+      previous
+        .filter((item) => item.status === "completed" && item.reply !== undefined)
+        .slice(-8)
+        .flatMap((item) => [
+          { role: "user" as const, content: item.input, timestamp: 0 },
+          pastAssistant(item.reply!),
+        ]),
+    )
+    closeSession = close
     const pending = [...previous, turn]
     await save(pending)
     turns = pending
@@ -131,7 +192,9 @@ app.post<{ Body: { input: string } }>("/api/chat", {
     let cancelled = false
     const abort = () => {
       cancelled = true
-      agent.abort()
+      void session.abort().catch((error: unknown) => {
+        request.log.error({ err: error, runId: turn.id }, "停止 PI 会话失败")
+      })
     }
     disconnect = () => {
       if (!reply.raw.writableFinished) abort()
@@ -153,14 +216,20 @@ app.post<{ Body: { input: string } }>("/api/chat", {
     publish({ type: "start", turn })
 
     let final: Turn
-    const unsubscribe = agent.subscribe((event) => {
+    let last: AssistantMessage | undefined
+    const unsubscribe = session.subscribe((event) => {
+      // SDK 预检期间可能尚未创建活动运行，启动时补发已收到的取消。
+      // 事件回调不等待 abort Promise，避免在运行启动事件内等待 idle。
+      if (event.type === "agent_start" && cancelled) abort()
       if (!cancelled && event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
         publish({ type: "delta", text: event.assistantMessageEvent.delta })
       }
+      if (event.type === "message_end" && event.message.role === "assistant") last = event.message
     })
     try {
-      await agent.prompt(input)
-      const last = agent.state.messages.at(-1)
+      if (reply.raw.destroyed) cancelled = true
+      if (!cancelled) await session.prompt(input, { source: "rpc", expandPromptTemplates: false })
+      assertHealthy()
       const text = last?.role === "assistant" && last.stopReason === "stop"
         ? last.content.map((part) => part.type === "text" ? part.text : "").join("")
         : ""
@@ -193,9 +262,15 @@ app.post<{ Body: { input: string } }>("/api/chat", {
     if (!streaming) return reply.code(500).send({ error: "启动对话失败。" })
   } finally {
     cancelActive = undefined
-    activeId = undefined
     if (disconnect) reply.raw.removeListener("close", disconnect)
     if (streaming && !reply.raw.destroyed) reply.raw.end()
+    try {
+      await closeSession?.()
+    } catch (error) {
+      request.log.error({ err: error, runId: turn.id }, "释放 PI 会话失败")
+    } finally {
+      activeId = undefined
+    }
   }
 })
 

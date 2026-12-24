@@ -15,6 +15,12 @@ export interface Turn {
   error?: string
 }
 
+/** 已确认写入的回复文件。 */
+export interface ReplyFileResponse {
+  /** 相对于服务端工作目录的文件路径。 */
+  path: string
+}
+
 /** 每个 SSE 帧中的 JSON 内容。 */
 export type ChatEvent =
   | { /** 此帧的事件类型。 */ type: "start" | "end"; /** 服务端保存的当前轮记录。 */ turn: Turn }

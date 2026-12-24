@@ -1,6 +1,8 @@
 # yagent
 
-本机单用户对话验证。页面通过 Fastify 调用 PI 1.7.0，将对话保存到 `data/chat.json`。刷新可读回历史，服务重启后未完成的回复显示为中断。
+yagent 是基于 `@earendil-works/pi-coding-agent` 1.7.0 构建的通用 Agent 运行平台，由 Harness、PI Agent 适配器、本地存储适配器和多个可选应用扩展包组成。每个运行环境可装配模型、系统提示词、Skill、PI 扩展、MCP、自定义工具和上下文资源。
+
+[设计文档](./docs/Agent设计/README.md)
 
 需要 Node.js 22.19 或更高版本和 pnpm。
 
@@ -16,4 +18,6 @@ pnpm build
 pnpm start
 ```
 
-访问 [http://127.0.0.1:3000](http://127.0.0.1:3000)。开发时，可分别运行 `pnpm dev` 和 `pnpm dev:web`，打开 Vite 提供的地址。
+访问 [http://127.0.0.1:3000](http://127.0.0.1:3000)，新建会话后可提交：`请新建 notes.md，正文写入「本地文件测试」。` 模型调用 `create_markdown` 后，页面会在运行结果中显示已提交的下载项。
+
+当前运行入口仅面向本机单用户。新会话通过产品接口和 AI SDK UI Message Stream v1 通信，产品记录、PI transcript 和产物保存在 `data/harness/`；原有 `data/chat.json` 与 `data/replies/` 不读取、不迁移。模型端点需支持 OpenAI Chat Completions 的流式工具调用。开发时分别运行 `pnpm dev` 和 `pnpm dev:web`。

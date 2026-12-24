@@ -3,7 +3,7 @@ import type { ThreadMessageLike } from "@assistant-ui/react"
 import { useEffect, useRef, useState } from "react"
 import { createRoot } from "react-dom/client"
 import { MAX_INPUT_LENGTH } from "../shared.ts"
-import type { ChatEvent, Turn } from "../shared.ts"
+import type { ChatEvent, ReplyFileResponse, Turn } from "../shared.ts"
 import "./style.css"
 
 async function request(path: string, options?: RequestInit) {
@@ -39,9 +39,38 @@ async function* readEvents(body: ReadableStream<Uint8Array>) {
 }
 
 const convertMessage = (message: ThreadMessageLike) => message
-const messageComponents = {
-  UserMessage: () => <MessagePrimitive.Root className="message user"><MessagePrimitive.Parts /></MessagePrimitive.Root>,
-  AssistantMessage: () => <MessagePrimitive.Root className="message assistant"><MessagePrimitive.Parts /></MessagePrimitive.Root>,
+
+function ReplyFileButton({ turnId }: { /** 已保存完整回复所属的轮次 ID。 */ turnId: string }) {
+  const [writing, setWriting] = useState(false)
+  const [path, setPath] = useState("")
+  const [error, setError] = useState("")
+  const writeLock = useRef(false)
+
+  async function writeFile() {
+    if (writeLock.current) return
+    writeLock.current = true
+    setWriting(true)
+    setPath("")
+    setError("")
+    try {
+      const response = await request("/api/chat/" + turnId + "/file", { method: "POST" })
+      const result = await response.json() as ReplyFileResponse
+      setPath(result.path)
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "文件写入未确认，请重试。")
+    } finally {
+      writeLock.current = false
+      setWriting(false)
+    }
+  }
+
+  return <div className="reply-file">
+    <button type="button" disabled={writing} onClick={() => void writeFile()}>
+      {writing ? "正在写入…" : "写入新文件"}
+    </button>
+    {path && <p role="status">已写入 <code>{path}</code></p>}
+    {error && <p className="error" role="alert">{error}</p>}
+  </div>
 }
 
 function App() {
@@ -142,7 +171,12 @@ function App() {
       || (turn.status === "interrupted" ? "服务重启，本轮回复已中断。" : "")
       || turn.error
     const user: ThreadMessageLike = { id: turn.id, role: "user", content: turn.input }
-    return reply ? [user, { id: turn.id + "-reply", role: "assistant", content: reply }] : [user]
+    return reply ? [user, {
+      id: turn.id + "-reply",
+      role: "assistant",
+      content: reply,
+      metadata: { custom: turn.status === "completed" && turn.reply ? { turnId: turn.id } : {} },
+    }] : [user]
   })
   const runtime = useExternalStoreRuntime({
     messages,
@@ -157,7 +191,11 @@ function App() {
       <header><h1>yagent</h1></header>
       <ThreadPrimitive.Viewport className="history" aria-label="对话记录">
         {loaded && turns.length === 0 && <p className="empty">想聊点什么？</p>}
-        <ThreadPrimitive.Messages components={messageComponents} />
+        <ThreadPrimitive.Messages>{({ message }) => <MessagePrimitive.Root className={"message " + message.role}>
+          <MessagePrimitive.Parts />
+          {message.role === "assistant" && typeof message.metadata.custom.turnId === "string"
+            && <ReplyFileButton turnId={message.metadata.custom.turnId} />}
+        </MessagePrimitive.Root>}</ThreadPrimitive.Messages>
       </ThreadPrimitive.Viewport>
       <form className="composer" onSubmit={(event) => { event.preventDefault(); void send() }}>
         {error && <div className="error" role="alert">
