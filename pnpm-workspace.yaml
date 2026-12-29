@@ -1,9 +1,0 @@
-packages:
-  - "apps/*"
-  - "contracts"
-  - "harness/*"
-  - "integrations/*"
-
-allowBuilds:
-  esbuild: false
-  protobufjs: false
