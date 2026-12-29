@@ -11,6 +11,12 @@
     "erasableSyntaxOnly": true,
     "noEmit": true
   },
-  "include": ["server/**/*.ts", "web/**/*.tsx", "shared.ts", "vite.config.ts"]
+  "include": [
+    "apps/**/*.ts",
+    "apps/**/*.tsx",
+    "contracts/**/*.ts",
+    "harness/**/*.ts",
+    "integrations/**/*.ts",
+    "vite.config.ts"
+  ]
 }
-

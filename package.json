@@ -6,11 +6,11 @@
     "node": ">=22.19.0"
   },
   "scripts": {
-    "dev": "node --env-file-if-exists=.env --watch server/index.ts",
+    "dev": "node --env-file-if-exists=.env --watch apps/server/src/index.ts",
     "dev:web": "vite --host 127.0.0.1",
     "check": "tsc --noEmit",
     "build": "pnpm check && vite build",
-    "start": "node --env-file-if-exists=.env server/index.ts --serve"
+    "start": "node --env-file-if-exists=.env apps/server/src/index.ts"
   },
   "dependencies": {
     "@assistant-ui/react": "0.15.25",
