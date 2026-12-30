@@ -24,6 +24,7 @@ const app = buildServer({
     apiUrl: required("YAGENT_API_URL"),
     apiKey: required("YAGENT_API_KEY"),
   },
+  systemPrompt: process.env.YAGENT_SYSTEM_PROMPT ?? "",
   webDir: resolve("dist"),
 })
 

@@ -2,11 +2,19 @@ import { randomUUID } from "node:crypto"
 import type {
   CreateHostSession,
   HostSessionRefs,
+  ModelConfigRef,
+  RunSummary,
+  RunTextAgent,
   RuntimeEnvironmentSnapshot,
   SessionApplicationPort,
+  SessionDetail,
   SessionSummary,
 } from "../../../contracts/index.ts"
 import { ProductFailure } from "../../product-error.ts"
+import {
+  startTextRun,
+  type TextRunStore,
+} from "./start-text-run.ts"
 
 /** 随会话一起提交的内部创建记录。 */
 export interface NewSessionRecord {
@@ -32,17 +40,28 @@ export interface SessionStore {
   discardWorkspace(sessionId: string): void
   /** 复核创建权限并原子提交会话。 */
   commitSession(record: NewSessionRecord): SessionSummary
-  /** 查询获准打开的会话。 */
-  findSession(principalId: string, sessionId: string): SessionSummary | undefined
+  /** 查询获准读取的会话及已提交历史。 */
+  findSessionDetail(principalId: string, sessionId: string): SessionDetail | undefined
+  /** 查询获准读取的单个运行。 */
+  findRun(principalId: string, sessionId: string, runId: string): RunSummary | undefined
   /** 列出当前主体获准读取的会话。 */
   listSessions(principalId: string): SessionSummary[]
 }
 
+export interface SessionApplication extends SessionApplicationPort {
+  /** 等待所有已受理后台运行完成结算。 */
+  waitForRuns(): Promise<void>
+}
+
 export function createSessionApplication(
-  store: SessionStore,
+  store: SessionStore & TextRunStore,
   createHostSession: CreateHostSession,
-  { modelId, apiUrl }: Pick<RuntimeEnvironmentSnapshot, "modelId" | "apiUrl">,
-): SessionApplicationPort {
+  defaultModel: ModelConfigRef,
+  systemPrompt: string,
+  runTextAgent: RunTextAgent,
+): SessionApplication {
+  const { modelId, apiUrl } = defaultModel
+  const pendingRuns = new Set<Promise<void>>()
   return {
     createSession(principalId) {
       const sessionId = randomUUID()
@@ -75,9 +94,36 @@ export function createSessionApplication(
     },
     listSessions: store.listSessions,
     openSession(principalId, sessionId) {
-      const session = store.findSession(principalId, sessionId)
+      const session = store.findSessionDetail(principalId, sessionId)
       if (!session) throw new ProductFailure("session-not-found")
       return session
+    },
+    getRun(principalId, sessionId, runId) {
+      const run = store.findRun(principalId, sessionId, runId)
+      if (!run) throw new ProductFailure("run-not-found")
+      return run
+    },
+    startRun(principalId, sessionId, text) {
+      const run = startTextRun(
+        store,
+        runTextAgent,
+        defaultModel,
+        systemPrompt,
+        principalId,
+        sessionId,
+        text,
+      )
+      pendingRuns.add(run.settlement)
+      void run.settlement.then(
+        () => pendingRuns.delete(run.settlement),
+        () => pendingRuns.delete(run.settlement),
+      )
+      return run.chunks
+    },
+    async waitForRuns() {
+      while (pendingRuns.size > 0) {
+        await Promise.allSettled([...pendingRuns])
+      }
     },
   }
 }

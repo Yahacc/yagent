@@ -6,12 +6,18 @@ import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import test, { type TestContext } from "node:test"
 import type { FastifyInstance } from "fastify"
-import type { ProductError, SessionListResult, SessionSummary } from "../contracts/index.ts"
+import type {
+  ProductError,
+  SessionDetail,
+  SessionListResult,
+  SessionSummary,
+} from "../contracts/index.ts"
 import { buildServer, type ServerOptions } from "./server.ts"
 
 const deployment = {
   principalId: "owner-a",
   password: "test-password",
+  systemPrompt: "",
   defaultModel: {
     modelId: "fixture-model-v1",
     apiUrl: "http://127.0.0.1:65534/v1",
@@ -83,7 +89,18 @@ async function createSession(
   assert.equal(response.headers.location, "/api/sessions/" + session.sessionId)
   const opened = await open(app, session.sessionId)
   assert.equal(opened.statusCode, 200)
-  assert.deepEqual(opened.json<SessionSummary>(), session)
+  const detail = opened.json<SessionDetail>()
+  assert.deepEqual(
+    {
+      sessionId: detail.sessionId,
+      title: detail.title,
+      createdAt: detail.createdAt,
+      environment: detail.environment,
+      messages: detail.messages,
+      runs: detail.runs,
+    },
+    { ...session, messages: [], runs: [] },
+  )
   return session
 }
 
@@ -243,22 +260,24 @@ test("完整 v1 数据库迁移后保留旧会话和非秘密运行环境", asyn
   const app = start()
   const opened = await open(app, sessionId)
   assert.equal(opened.statusCode, 200)
-  assert.deepEqual(opened.json<SessionSummary>(), {
+  assert.deepEqual(opened.json<SessionDetail>(), {
     sessionId,
     title: "新会话",
     createdAt: "2025-01-02T03:04:05.000Z",
     environment: { modelId: "legacy-model-id" },
+    messages: [],
+    runs: [],
   })
 
   const migrated = new DatabaseSync(join(privateDir, "product.sqlite"))
   try {
-    assert.equal(migrated.prepare("PRAGMA user_version").get()?.user_version, 2)
+    assert.equal(migrated.prepare("PRAGMA user_version").get()?.user_version, 4)
     assert.deepEqual(
       migrated
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
         .all()
         .map((row) => String(row.name)),
-      ["principals", "sessions"],
+      ["messages", "principals", "runs", "sessions"],
     )
     assert.deepEqual(migrated.prepare("PRAGMA foreign_key_check").all(), [])
     assert.deepEqual(
@@ -326,7 +345,7 @@ test("sessions 插入失败时整体回滚，移除故障后可原子提交", as
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
         .all()
         .map((row) => String(row.name)),
-      ["principals", "sessions"],
+      ["messages", "principals", "runs", "sessions"],
     )
     assert.deepEqual(tableColumns(database, "principals"), [
       "principal_id",
@@ -440,7 +459,18 @@ test("重启后保留旧模型，新会话使用当前默认模型，其他主�
   })
   const opened = await open(app, original.sessionId)
   assert.equal(opened.statusCode, 200)
-  assert.deepEqual(opened.json<SessionSummary>(), original)
+  const detail = opened.json<SessionDetail>()
+  assert.deepEqual(
+    {
+      sessionId: detail.sessionId,
+      title: detail.title,
+      createdAt: detail.createdAt,
+      environment: detail.environment,
+      messages: detail.messages,
+      runs: detail.runs,
+    },
+    { ...original, messages: [], runs: [] },
+  )
   const rotated = await createSession(app, replacementModel.modelId)
   assert.equal(original.environment.modelId, deployment.defaultModel.modelId)
   assert.equal(rotated.environment.modelId, replacementModel.modelId)

@@ -5,6 +5,11 @@ export type ProductErrorCode =
   | "environment-unavailable"
   | "storage-unavailable"
   | "host-unavailable"
+  | "invalid-input"
+  | "run-not-found"
+  | "run-active"
+  | "run-not-active"
+  | "agent-failed"
 
 export class ProductFailure extends Error {
   /** HTTP 边界用于选择响应状态的产品错误码。 */

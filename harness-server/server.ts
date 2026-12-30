@@ -1,6 +1,7 @@
 import Fastify, { type FastifyInstance } from "fastify"
-import type { ModelConfigRef } from "../contracts/index.ts"
+import type { ModelConfigRef, RunTextAgent } from "../contracts/index.ts"
 import { createInitialSession } from "../pi-adaptor/initial-session.ts"
+import { createPiTextAgent } from "../pi-adaptor/text-run.ts"
 import { registerLocalHttp } from "./http/local-http.ts"
 import { createSessionApplication } from "./modules/session/create-session.ts"
 import { openSessionStore } from "./storage/session-store.ts"
@@ -15,6 +16,10 @@ export interface ServerOptions {
   password: string
   /** 部署提供的默认模型接入配置。 */
   defaultModel: ModelConfigRef
+  /** 当前唯一一份部署系统提示词，允许为空。 */
+  systemPrompt: string
+  /** 测试或嵌入时可替换的真实文本运行边界。 */
+  runTextAgent?: RunTextAgent
   /** Vite 构建输出路径，配置时托管 Web 页面。 */
   webDir?: string
 }
@@ -50,15 +55,22 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       requestTimeout: 10_000,
       logger: { redact: ["req.headers.authorization"] },
     })
+    const sessions = createSessionApplication(
+      storage.store,
+      createInitialSession,
+      options.defaultModel,
+      options.systemPrompt,
+      options.runTextAgent ?? createPiTextAgent(options.defaultModel),
+    )
     registerLocalHttp(app, {
       principalId: options.principalId,
       password: options.password,
-      sessions: createSessionApplication(storage.store, createInitialSession, options.defaultModel),
+      sessions,
       webDir: options.webDir,
     })
-    app.addHook("onClose", (_app, done) => {
+    app.addHook("onClose", async () => {
+      await sessions.waitForRuns()
       storage.close()
-      done()
     })
     return app
   } catch (cause) {

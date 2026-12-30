@@ -9,13 +9,16 @@
   "scripts": {
     "check": "tsc --noEmit",
     "build": "pnpm check && vite build",
-    "test": "node --test \"harness-server/**/*.test.ts\"",
+    "test": "node --test \"harness-server/**/*.test.ts\" \"pi-adaptor/**/*.test.ts\"",
     "start": "node --env-file-if-exists=.env harness-server/main.ts",
     "dev": "node --env-file-if-exists=.env --watch harness-server/main.ts",
     "dev:web": "vite --host 127.0.0.1"
   },
   "dependencies": {
+    "@assistant-ui/react": "0.15.25",
+    "@earendil-works/pi-ai": "1.7.0",
     "@earendil-works/pi-coding-agent": "1.7.0",
+    "ai": "7.0.101",
     "fastify": "5.12.5",
     "react": "19.2.6",
     "react-dom": "19.2.6",

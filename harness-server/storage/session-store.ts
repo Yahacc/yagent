@@ -1,9 +1,15 @@
 import { lstatSync, mkdirSync, realpathSync, rmdirSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { DatabaseSync, type SQLOutputValue } from "node:sqlite"
-import type { SessionSummary } from "../../contracts/index.ts"
+import type {
+  ConversationMessage,
+  RunSummary,
+  SessionDetail,
+  SessionSummary,
+} from "../../contracts/index.ts"
 import { ProductFailure } from "../product-error.ts"
 import type { SessionStore } from "../modules/session/create-session.ts"
+import type { TextRunStore } from "../modules/session/start-text-run.ts"
 
 const sessionSchema = `
   CREATE TABLE sessions (
@@ -20,8 +26,56 @@ const sessionSchema = `
   ) STRICT;
 `
 
+const runSchema = `
+  CREATE TABLE runs (
+    sequence INTEGER PRIMARY KEY,
+    run_id TEXT NOT NULL UNIQUE,
+    session_id TEXT NOT NULL REFERENCES sessions(session_id),
+    status TEXT NOT NULL CHECK (status IN ('running', 'completed', 'failed')),
+    user_message_id TEXT NOT NULL UNIQUE,
+    assistant_message_id TEXT NOT NULL UNIQUE,
+    error_code TEXT,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    CHECK (
+      (status = 'running' AND error_code IS NULL AND finished_at IS NULL)
+      OR
+      (status = 'completed' AND error_code IS NULL AND finished_at IS NOT NULL)
+      OR
+      (status = 'failed' AND error_code IS NOT NULL AND finished_at IS NOT NULL)
+    )
+  ) STRICT;
+
+  CREATE UNIQUE INDEX active_run_by_session
+  ON runs(session_id) WHERE status = 'running';
+
+  CREATE TABLE messages (
+    sequence INTEGER PRIMARY KEY,
+    message_id TEXT NOT NULL UNIQUE,
+    session_id TEXT NOT NULL REFERENCES sessions(session_id),
+    run_id TEXT NOT NULL REFERENCES runs(run_id),
+    role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+    content TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (run_id, role)
+  ) STRICT;
+
+  CREATE INDEX messages_by_session ON messages(session_id, sequence);
+  CREATE INDEX runs_by_session ON runs(session_id, sequence);
+`
+
+const RUN_CHECKPOINT_PREFIX = "run:"
+
 const readableSessions = `
   SELECT s.session_id, s.title, s.created_at, s.model_id
+  FROM sessions AS s
+  JOIN principals AS p ON p.principal_id = s.principal_id
+  WHERE s.principal_id = ? AND p.can_read = 1 AND s.can_read = 1
+`
+
+const readableSessionRecord = `
+  SELECT s.session_id, s.principal_id, s.title, s.created_at, s.model_id,
+         s.api_url, s.workspace, s.host_session_ref, s.checkpoint_ref
   FROM sessions AS s
   JOIN principals AS p ON p.principal_id = s.principal_id
   WHERE s.principal_id = ? AND p.can_read = 1 AND s.can_read = 1
@@ -34,6 +88,38 @@ function projectSession(row: Record<string, SQLOutputValue>): SessionSummary {
     createdAt: row.created_at as string,
     environment: { modelId: row.model_id as string },
   }
+}
+
+function projectMessage(row: Record<string, SQLOutputValue>): ConversationMessage {
+  return {
+    messageId: row.message_id as string,
+    role: row.role as ConversationMessage["role"],
+    text: row.content as string,
+    createdAt: row.created_at as string,
+    runId: row.run_id as string,
+  }
+}
+
+function projectRun(row: Record<string, SQLOutputValue>): RunSummary {
+  const status = row.status as RunSummary["status"]
+  return {
+    runId: row.run_id as string,
+    userMessageId: row.user_message_id as string,
+    assistantMessageId: row.assistant_message_id as string,
+    status,
+    startedAt: row.started_at as string,
+    finishedAt: row.finished_at === null ? undefined : row.finished_at as string,
+    errorCode: row.error_code === null ? undefined : row.error_code as string,
+    error: status === "failed" ? "Agent 运行失败。" : undefined,
+  }
+}
+
+function readAssistantMessageId(database: DatabaseSync, runId: string): string {
+  const row = database.prepare(
+    "SELECT assistant_message_id AS message_id FROM runs WHERE run_id = ?",
+  ).get(runId)
+  if (!row || typeof row.message_id !== "string") throw new Error("运行缺少消息标识。")
+  return row.message_id
 }
 
 function transaction<T>(database: DatabaseSync, run: () => T): T {
@@ -52,6 +138,26 @@ function transaction<T>(database: DatabaseSync, run: () => T): T {
     }
     throw cause
   }
+}
+
+function readSnapshot<T>(database: DatabaseSync, run: () => T): T {
+  database.exec("BEGIN DEFERRED")
+  let outcome: { ok: true; value: T } | { ok: false; error: unknown }
+  try {
+    outcome = { ok: true, value: run() }
+  } catch (error) {
+    outcome = { ok: false, error }
+  }
+  try {
+    database.exec("ROLLBACK")
+  } catch (rollbackError) {
+    if (!outcome.ok) {
+      throw new AggregateError([outcome.error, rollbackError], "SQLite 读事务回滚失败。")
+    }
+    throw rollbackError
+  }
+  if (!outcome.ok) throw outcome.error
+  return outcome.value
 }
 
 function storageOperation<T>(run: () => T): T {
@@ -105,13 +211,32 @@ function initialize(database: DatabaseSync, principal: string): void {
         DROP TABLE model_config_versions;
         DROP TABLE system_prompt_versions;
       `)
-    } else if (version !== 2) {
+    } else if (version !== 2 && version !== 3 && version !== 4) {
       throw new Error("不支持的产品数据库版本。")
     }
-    if (version !== 2) {
+
+    if (version === 0) {
       database.exec(`
         CREATE INDEX sessions_by_principal ON sessions(principal_id, created_at, session_id);
-        PRAGMA user_version = 2;
+      `)
+    }
+    if (version < 3) {
+      database.exec(runSchema + "PRAGMA user_version = 3;")
+    }
+    if (version < 4) {
+      database.exec(`
+        UPDATE sessions
+        SET checkpoint_ref = COALESCE(
+          'run:' || (
+            SELECT r.run_id
+            FROM runs AS r
+            WHERE r.session_id = sessions.session_id AND r.status = 'completed'
+            ORDER BY r.sequence DESC
+            LIMIT 1
+          ),
+          'root:' || session_id
+        );
+        PRAGMA user_version = 4;
       `)
     }
     database.prepare(`
@@ -160,7 +285,78 @@ export function openSessionStore(dataDir: string, principal: string) {
       return join(workspaceRoot, sessionId)
     }
 
-    const store: SessionStore = {
+    function findReadableSessionRecord(principalId: string, sessionId: string) {
+      return database.prepare(readableSessionRecord + " AND s.session_id = ?")
+        .get(principalId, sessionId)
+    }
+
+    function findSessionDetail(principalId: string, sessionId: string): SessionDetail | undefined {
+      const row = findReadableSessionRecord(principalId, sessionId)
+      if (!row) return undefined
+      const messages = database.prepare(`
+        SELECT m.message_id, m.role, m.content, m.created_at, m.run_id
+        FROM messages AS m
+        JOIN sessions AS s ON s.session_id = m.session_id
+        JOIN principals AS p ON p.principal_id = s.principal_id
+        WHERE s.session_id = ? AND s.principal_id = ? AND p.can_read = 1 AND s.can_read = 1
+        ORDER BY m.sequence
+      `).all(sessionId, principalId).map(projectMessage)
+      const runs = database.prepare(`
+        SELECT r.run_id, r.user_message_id, r.assistant_message_id, r.status,
+               r.started_at, r.finished_at, r.error_code
+        FROM runs AS r
+        JOIN sessions AS s ON s.session_id = r.session_id
+        JOIN principals AS p ON p.principal_id = s.principal_id
+        WHERE s.session_id = ? AND s.principal_id = ? AND p.can_read = 1 AND s.can_read = 1
+        ORDER BY r.sequence
+      `).all(sessionId, principalId).map(projectRun)
+      return { ...projectSession(row), messages, runs }
+    }
+
+    function findRun(principalId: string, sessionId: string, runId: string): RunSummary | undefined {
+      const row = database.prepare(`
+        SELECT r.run_id, r.user_message_id, r.assistant_message_id, r.status,
+               r.started_at, r.finished_at, r.error_code
+        FROM runs AS r
+        JOIN sessions AS s ON s.session_id = r.session_id
+        JOIN principals AS p ON p.principal_id = s.principal_id
+        WHERE s.session_id = ? AND r.run_id = ? AND s.principal_id = ?
+          AND p.can_read = 1 AND s.can_read = 1
+      `).get(sessionId, runId, principalId)
+      return row ? projectRun(row) : undefined
+    }
+
+    function findCheckpointMessages(
+      sessionId: string,
+      checkpointRef: string,
+    ): ConversationMessage[] {
+      if (checkpointRef === "root:" + sessionId) return []
+      if (!checkpointRef.startsWith(RUN_CHECKPOINT_PREFIX)) {
+        throw new ProductFailure("environment-unavailable", {
+          reason: "checkpoint-unavailable",
+        })
+      }
+      const checkpointRunId = checkpointRef.slice(RUN_CHECKPOINT_PREFIX.length)
+      const checkpoint = database.prepare(`
+        SELECT sequence, status
+        FROM runs
+        WHERE run_id = ? AND session_id = ?
+      `).get(checkpointRunId, sessionId)
+      if (!checkpoint || checkpoint.status !== "completed") {
+        throw new ProductFailure("environment-unavailable", {
+          reason: "checkpoint-unavailable",
+        })
+      }
+      return database.prepare(`
+        SELECT m.message_id, m.role, m.content, m.created_at, m.run_id
+        FROM messages AS m
+        JOIN runs AS r ON r.run_id = m.run_id
+        WHERE m.session_id = ? AND r.status = 'completed' AND r.sequence <= ?
+        ORDER BY m.sequence
+      `).all(sessionId, checkpoint.sequence).map(projectMessage)
+    }
+
+    const store: SessionStore & TextRunStore = {
       prepareWorkspace(principalId, sessionId) {
         return useStore(() => {
           assertCanCreate(principalId)
@@ -217,15 +413,147 @@ export function openSessionStore(dataDir: string, principal: string) {
           return summary
         })
       },
-      findSession(principalId, sessionId) {
-        return useStore(() => {
-          const row = database.prepare(readableSessions + " AND s.session_id = ?").get(principalId, sessionId)
-          return row ? projectSession(row) : undefined
-        })
-      },
       listSessions(principalId) {
         return useStore(() => database.prepare(readableSessions + " ORDER BY s.created_at, s.session_id")
           .all(principalId).map(projectSession))
+      },
+      findSessionDetail(principalId, sessionId) {
+        return useStore(() => readSnapshot(
+          database,
+          () => findSessionDetail(principalId, sessionId),
+        ))
+      },
+      findRun(principalId, sessionId, runId) {
+        return useStore(() => findRun(principalId, sessionId, runId))
+      },
+      acceptRun(record) {
+        return useStore(() => {
+          try {
+            return transaction(database, () => {
+              const readable = findReadableSessionRecord(record.principalId, record.sessionId)
+              if (!readable) throw new ProductFailure("session-not-found")
+              if (
+                readable.model_id !== record.expectedModelId ||
+                readable.api_url !== record.expectedApiUrl
+              ) {
+                throw new ProductFailure("environment-unavailable", {
+                  reason: "model-config-changed",
+                })
+              }
+              const messages = findCheckpointMessages(
+                record.sessionId,
+                readable.checkpoint_ref as string,
+              )
+              const active = database.prepare(
+                "SELECT 1 FROM runs WHERE session_id = ? AND status = 'running'",
+              ).get(record.sessionId)
+              if (active) throw new ProductFailure("run-active")
+              database.prepare(`
+                INSERT INTO runs (
+                  run_id, session_id, status, user_message_id, assistant_message_id, started_at
+                ) VALUES (?, ?, 'running', ?, ?, ?)
+              `).run(
+                record.runId,
+                record.sessionId,
+                record.userMessageId,
+                record.assistantMessageId,
+                record.startedAt,
+              )
+              database.prepare(`
+                INSERT INTO messages (
+                  message_id, session_id, run_id, role, content, created_at
+                ) VALUES (?, ?, ?, 'user', ?, ?)
+              `).run(
+                record.userMessageId,
+                record.sessionId,
+                record.runId,
+                record.text,
+                record.startedAt,
+              )
+              return {
+                run: {
+                  runId: record.runId,
+                  userMessageId: record.userMessageId,
+                  assistantMessageId: record.assistantMessageId,
+                  status: "running" as const,
+                  startedAt: record.startedAt,
+                },
+                context: {
+                  sessionId: record.sessionId,
+                  workspace: readable.workspace as string,
+                  messages,
+                },
+              }
+            })
+          } catch (error) {
+            if (
+              error instanceof Error &&
+              error.message.includes("UNIQUE constraint failed: runs.session_id")
+            ) {
+              throw new ProductFailure("run-active")
+            }
+            throw error
+          }
+        })
+      },
+      completeRun(record) {
+        return useStore(() => {
+          return transaction(database, () => {
+            const readable = findReadableSessionRecord(record.principalId, record.sessionId)
+            if (!readable) throw new ProductFailure("session-not-found")
+            const current = database.prepare(`
+              SELECT status FROM runs WHERE run_id = ? AND session_id = ?
+            `).get(record.runId, record.sessionId)
+            if (!current) throw new ProductFailure("run-not-found")
+            if (current.status === "completed") {
+              return findRun(record.principalId, record.sessionId, record.runId)!
+            }
+            if (current.status !== "running") {
+              throw new ProductFailure("run-not-active")
+            }
+
+            database.prepare(`
+              UPDATE runs
+              SET status = 'completed', finished_at = ?
+              WHERE run_id = ? AND session_id = ? AND status = 'running'
+            `).run(record.finishedAt, record.runId, record.sessionId)
+            const assistantMessageId = readAssistantMessageId(database, record.runId)
+            database.prepare(`
+              INSERT INTO messages (
+                message_id, session_id, run_id, role, content, created_at
+              ) VALUES (?, ?, ?, 'assistant', ?, ?)
+            `).run(
+              assistantMessageId,
+              record.sessionId,
+              record.runId,
+              record.assistantText,
+              record.finishedAt,
+            )
+            database.prepare(`
+              UPDATE sessions SET checkpoint_ref = ? WHERE session_id = ?
+            `).run(RUN_CHECKPOINT_PREFIX + record.runId, record.sessionId)
+            return findRun(record.principalId, record.sessionId, record.runId)!
+          })
+        })
+      },
+      failRun(record) {
+        return useStore(() => {
+          return transaction(database, () => {
+            const readable = findReadableSessionRecord(record.principalId, record.sessionId)
+            if (!readable) throw new ProductFailure("session-not-found")
+            const result = database.prepare(`
+              UPDATE runs
+              SET status = 'failed', error_code = ?, finished_at = ?
+              WHERE run_id = ? AND session_id = ? AND status = 'running'
+            `).run(record.errorCode, record.finishedAt, record.runId, record.sessionId)
+            if (result.changes === 0) {
+              const existing = findRun(record.principalId, record.sessionId, record.runId)
+              if (!existing) throw new ProductFailure("run-not-found")
+              return existing
+            }
+            return findRun(record.principalId, record.sessionId, record.runId)!
+          })
+        })
       },
     }
 

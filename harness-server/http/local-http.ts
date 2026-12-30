@@ -1,10 +1,18 @@
 import { createHash, timingSafeEqual } from "node:crypto"
 import { readFile, realpath, stat } from "node:fs/promises"
 import { extname, isAbsolute, relative, resolve, sep } from "node:path"
+import { Readable } from "node:stream"
+import type { ReadableStream as NodeReadableStream } from "node:stream/web"
+import {
+  createUIMessageStream,
+  createUIMessageStreamResponse,
+  type UIMessage,
+} from "ai"
 import type { FastifyInstance, FastifyReply } from "fastify"
 import Type from "typebox"
 import { Check } from "typebox/value"
 import type {
+  ConversationMessageMetadata,
   ProductError,
   SessionApplicationPort,
 } from "../../contracts/index.ts"
@@ -33,6 +41,11 @@ const PRODUCT_HTTP_STATUS: Readonly<Record<ProductErrorCode, number>> = {
   "environment-unavailable": 409,
   "storage-unavailable": 503,
   "host-unavailable": 503,
+  "invalid-input": 400,
+  "run-not-found": 404,
+  "run-active": 409,
+  "run-not-active": 409,
+  "agent-failed": 502,
 }
 
 const FASTIFY_ERROR_CODES: Readonly<Partial<Record<number, string>>> = {
@@ -53,6 +66,23 @@ const createSessionBodySchema = Type.Object({}, { additionalProperties: false })
 const sessionRouteParamsSchema = Type.Object(
   {
     sessionId: Type.String({ pattern: UUID_V4_PATTERN }),
+  },
+  { additionalProperties: false },
+)
+
+/** 文本运行提交只接受非空、有界的用户正文。 */
+const startRunBodySchema = Type.Object(
+  {
+    text: Type.String({ minLength: 1, maxLength: 16_000 }),
+  },
+  { additionalProperties: false },
+)
+
+/** 运行查询同时校验路径中的会话和运行标识。 */
+const runRouteParamsSchema = Type.Object(
+  {
+    sessionId: Type.String({ pattern: UUID_V4_PATTERN }),
+    runId: Type.String({ pattern: UUID_V4_PATTERN }),
   },
   { additionalProperties: false },
 )
@@ -320,6 +350,94 @@ export function registerLocalHttp(
     }
 
     return options.sessions.openSession(options.principalId, request.params.sessionId)
+  })
+
+  app.post("/api/sessions/:sessionId/runs", (request, reply) => {
+    if (!isJsonContentType(request.headers["content-type"])) {
+      return sendFailure(reply, 415, "unsupported-media-type")
+    }
+    if (
+      !Check(sessionRouteParamsSchema, request.params) ||
+      !Check(startRunBodySchema, request.body)
+    ) {
+      return sendFailure(reply, 400, "invalid-input")
+    }
+
+    const chunks = options.sessions.startRun(
+      options.principalId,
+      request.params.sessionId,
+      request.body.text,
+    )
+    const stream = createUIMessageStream<UIMessage<ConversationMessageMetadata>>({
+      execute: async ({ writer }) => {
+        for await (const chunk of chunks) {
+          switch (chunk.type) {
+            case "run-started":
+              writer.write({
+                type: "start",
+                messageId: chunk.assistantMessageId,
+                messageMetadata: {
+                  sessionId: chunk.sessionId,
+                  runId: chunk.runId,
+                  userMessageId: chunk.userMessageId,
+                },
+              })
+              break
+            case "text-start":
+              writer.write({ type: "text-start", id: chunk.partId })
+              break
+            case "text-delta":
+              writer.write({
+                type: "text-delta",
+                id: chunk.partId,
+                delta: chunk.delta,
+              })
+              break
+            case "text-end":
+              writer.write({ type: "text-end", id: chunk.partId })
+              break
+            case "run-ended":
+              writer.write({
+                type: "message-metadata",
+                messageMetadata: { outcome: chunk.outcome },
+              })
+              writer.write({
+                type: "finish",
+                finishReason: chunk.outcome.status === "completed" ? "stop" : "error",
+              })
+              break
+            case "storage-unavailable":
+              writer.write({ type: "error", errorText: "storage-unavailable" })
+              break
+          }
+        }
+      },
+    })
+    const response = createUIMessageStreamResponse({
+      status: 200,
+      stream,
+      headers: {
+        "Cache-Control": "private, no-store",
+      },
+    })
+    if (!response.body) throw new Error("UI Message Stream 缺少响应正文。")
+
+    reply.code(200)
+    response.headers.forEach((value, name) => {
+      reply.header(name, value)
+    })
+    reply.header("Cache-Control", "private, no-store")
+    return reply.send(
+      Readable.fromWeb(response.body as unknown as NodeReadableStream<Uint8Array>),
+    )
+  })
+
+  app.get("/api/sessions/:sessionId/runs/:runId", (request, reply) => {
+    if (!Check(runRouteParamsSchema, request.params)) {
+      return sendFailure(reply, 400, "invalid-input")
+    }
+    const { sessionId, runId } = request.params
+    return options.sessions.getRun(options.principalId, sessionId, runId)
   })
 
   if (options.webDir !== undefined) {
