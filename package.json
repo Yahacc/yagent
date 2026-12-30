@@ -1,0 +1,31 @@
+{
+  "name": "yagent",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@11.25.0",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "build": "pnpm check && vite build",
+    "test": "node --test \"harness-server/**/*.test.ts\"",
+    "start": "node --env-file-if-exists=.env harness-server/main.ts",
+    "dev": "node --env-file-if-exists=.env --watch harness-server/main.ts",
+    "dev:web": "vite --host 127.0.0.1"
+  },
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "1.7.0",
+    "fastify": "5.12.5",
+    "react": "19.2.6",
+    "react-dom": "19.2.6",
+    "typebox": "1.3.27"
+  },
+  "devDependencies": {
+    "@types/node": "22.19.19",
+    "@types/react": "19.2.14",
+    "@types/react-dom": "19.2.3",
+    "typescript": "5.9.3",
+    "vite": "7.3.6"
+  }
+}
