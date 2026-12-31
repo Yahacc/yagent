@@ -1,48 +1,44 @@
-import { resolve } from "node:path"
-import { buildServer } from "./server.ts"
+import { startService } from "./service.ts";
 
-function required(name: string): string {
-  const value = process.env[name]
-  if (value === undefined || !value.trim()) throw new Error("缺少部署配置 " + name)
-  return value
+const port = Number(process.env.PORT ?? 3000);
+const dataDir = process.env.YAGENT_DATA_DIR?.trim() || "./data";
+const principalRef = process.env.YAGENT_PRINCIPAL_ID?.trim() || "local";
+const modelId = process.env.YAGENT_MODEL?.trim() ?? "";
+const baseUrl = process.env.YAGENT_API_URL?.trim() ?? "";
+const api = process.env.YAGENT_MODEL_API?.trim() || "openai-completions";
+const systemPrompt = process.env.YAGENT_SYSTEM_PROMPT ?? "";
+
+if (!modelId || !baseUrl) {
+  console.error("缺少默认模型配置：请设置 YAGENT_MODEL 与 YAGENT_API_URL");
+  process.exit(1);
 }
-
-const [major, minor] = process.versions.node.split(".").map(Number)
-if (major < 22 || (major === 22 && minor < 19)) {
-  throw new Error("请使用 Node.js 22.19.0 或更新版本。")
+if (!Number.isInteger(port) || port < 0 || port > 65_535) {
+  console.error(`端口不合法：${process.env.PORT}`);
+  process.exit(1);
 }
-
-const port = Number(process.env.PORT || "3000")
-if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error("PORT 须为有效的 TCP 端口。")
-
-const app = buildServer({
-  dataDir: resolve(process.env.YAGENT_DATA_DIR || "data"),
-  principalId: required("YAGENT_PRINCIPAL_ID"),
-  password: required("YAGENT_LOCAL_PASSWORD"),
-  defaultModel: {
-    modelId: required("YAGENT_MODEL"),
-    apiUrl: required("YAGENT_API_URL"),
-    apiKey: required("YAGENT_API_KEY"),
-  },
-  systemPrompt: process.env.YAGENT_SYSTEM_PROMPT ?? "",
-  webDir: resolve("dist"),
-})
 
 try {
-  await app.listen({ host: "127.0.0.1", port })
+  const service = await startService({
+    dataDir,
+    principalRef,
+    modelRef: { id: modelId, api, baseUrl },
+    systemPrompt,
+    port,
+  });
+  console.log(`yagent 已启动：${service.url}（数据目录 ${dataDir}）`);
+
+  const stop = async () => {
+    await service.close();
+    process.exit(0);
+  };
+  process.on("SIGINT", stop);
+  process.on("SIGTERM", stop);
 } catch (error) {
-  await app.close()
-  throw error
-}
-
-async function shutdown(): Promise<void> {
-  try {
-    await app.close()
-  } catch (error) {
-    app.log.error({ err: error }, "本机服务关闭失败")
-    process.exitCode = 1
+  const code = (error as { code?: string }).code;
+  if (code === "WRITER_LEASE" || code === "LEGACY_DATA" || code === "RUNTIME_CONFIG") {
+    console.error(`启动被拒绝：${(error as Error).message}`);
+  } else {
+    console.error(error);
   }
+  process.exit(1);
 }
-
-process.once("SIGINT", () => void shutdown())
-process.once("SIGTERM", () => void shutdown())

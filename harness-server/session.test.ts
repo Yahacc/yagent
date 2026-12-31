@@ -1,488 +1,237 @@
-import assert from "node:assert/strict"
-import { randomUUID } from "node:crypto"
-import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises"
-import { tmpdir } from "node:os"
-import { join } from "node:path"
-import { DatabaseSync } from "node:sqlite"
-import test, { type TestContext } from "node:test"
-import type { FastifyInstance } from "fastify"
-import type {
-  ProductError,
-  SessionDetail,
-  SessionListResult,
-  SessionSummary,
-} from "../contracts/index.ts"
-import { buildServer, type ServerOptions } from "./server.ts"
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
+import type { AddressInfo } from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
+import test from "node:test";
+import type { CreateSessionResult, SessionView } from "../contracts/session.ts";
+import { createHttpApp } from "./http/app.ts";
+import { buildSnapshot } from "./modules/agent-runtime/build-snapshot.ts";
+import { createSession, readSession } from "./modules/session/create-session.ts";
+import { startService, type RunningService } from "./service.ts";
+import { openStorage } from "./storage/database.ts";
+import { SessionStore } from "./storage/session-store.ts";
+import { startHost } from "../pi-adaptor/host.ts";
 
-const deployment = {
-  principalId: "owner-a",
-  password: "test-password",
-  systemPrompt: "",
-  defaultModel: {
-    modelId: "fixture-model-v1",
-    apiUrl: "http://127.0.0.1:65534/v1",
-    apiKey: "fixture-api-key-v1",
-  },
-} satisfies Omit<ServerOptions, "dataDir">
+const MODEL = { id: "test-model", api: "openai-completions", baseUrl: "http://127.0.0.1:1/v1" };
 
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-const HOST_SESSION_REFERENCE_PATTERN =
-  /^host:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-const CHECKPOINT_REFERENCE_PATTERN =
-  /^root:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-const UTC_TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/
+function tempDir(): string {
+  return mkdtempSync(path.join(os.tmpdir(), "yagent-test-"));
+}
 
-async function fixture(t: TestContext) {
-  const dataDir = await mkdtemp(join(tmpdir(), "yagent-session-"))
-  const apps: FastifyInstance[] = []
-  t.after(async () => {
+function testService(dataDir: string): Promise<RunningService> {
+  return startService({ dataDir, principalRef: "local", modelRef: MODEL, systemPrompt: "", port: 0 });
+}
+
+async function post(baseUrl: string, requestKey: string) {
+  const response = await fetch(`${baseUrl}/api/sessions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ requestKey }),
+  });
+  return { status: response.status, body: (await response.json()) as CreateSessionResult };
+}
+
+async function get(baseUrl: string, sessionId: string) {
+  const response = await fetch(`${baseUrl}/api/sessions/${sessionId}`);
+  return { status: response.status, body: (await response.json()) as SessionView };
+}
+
+test("创建后立即打开的是同一完整会话", async () => {
+  const dataDir = tempDir();
+  const service = await testService(dataDir);
+  try {
+    const created = await post(service.url, "req-1");
+    assert.equal(created.status, 201);
+    assert.equal(created.body.created, true);
+    const view = created.body.session;
+
+    const opened = await get(service.url, view.sessionId);
+    assert.equal(opened.status, 200);
+    assert.deepEqual(opened.body, view);
+    assert.equal(opened.body.snapshot.principalRef, "local");
+    assert.equal(opened.body.host.transcriptSessionId, opened.body.checkpoint.transcriptSessionId);
+    assert.equal(opened.body.checkpoint.entryCount, 0);
+    assert.ok(existsSync(opened.body.snapshot.workspaceDir));
+
+    const replayed = await post(service.url, "req-1");
+    assert.equal(replayed.status, 200);
+    assert.equal(replayed.body.created, false);
+    assert.equal(replayed.body.session.sessionId, view.sessionId);
+  } finally {
+    await service.close();
+  }
+});
+
+test("快照装配、宿主初始化、提交失败都不留下可见会话", async () => {
+  const cases: Array<{ name: string; deps: (store: SessionStore) => Parameters<typeof createSession>[0] }> = [
+    {
+      name: "快照装配失败",
+      deps: (store) => ({
+        store,
+        runtime: {
+          build() {
+            throw new Error("snapshot failed");
+          },
+        },
+        host: { start: startHost },
+      }),
+    },
+    {
+      name: "宿主初始化失败",
+      deps: (store) => ({
+        store,
+        runtime: { build: (id: string) => buildSnapshot({ principalRef: "local", modelRef: MODEL, systemPrompt: "", dataDir: tempDir() }, id) },
+        host: {
+          async start() {
+            throw new Error("host failed");
+          },
+        },
+      }),
+    },
+    {
+      name: "提交失败",
+      deps: (store) => ({
+        store: {
+          findByRequestKey: () => null,
+          insertIfAbsent() {
+            throw new Error("commit failed");
+          },
+        },
+        runtime: { build: (id: string) => buildSnapshot({ principalRef: "local", modelRef: MODEL, systemPrompt: "", dataDir: tempDir() }, id) },
+        host: { start: startHost },
+      }),
+    },
+  ];
+
+  for (const item of cases) {
+    const dataDir = tempDir();
+    const storage = openStorage(dataDir);
+    const store = new SessionStore(storage.db);
+    const app = createHttpApp({
+      create: (request) => createSession(item.deps(store), request),
+      read: (id) => readSession(store, id),
+    });
+    await app.listen({ port: 0, host: "127.0.0.1" });
+    const url = `http://127.0.0.1:${(app.server.address() as AddressInfo).port}`;
     try {
-      for (const app of apps) await app.close()
+      const failed = await post(url, `req-${item.name}`);
+      assert.ok(failed.status >= 500, `${item.name} 应失败`);
+      assert.equal(store.count(), 0, `${item.name} 不得留下会话事实`);
+      const missing = await get(url, "any-id");
+      assert.equal(missing.status, 404, `${item.name} 后不应存在可见会话`);
     } finally {
-      await rm(dataDir, { recursive: true, force: true })
+      await app.close();
+      store.close();
     }
-  })
-  return {
-    dataDir,
-    databasePath: join(dataDir, "private", "product.sqlite"),
-    workspaces: () => readdir(join(dataDir, "workspaces")),
-    start(overrides: Partial<Omit<ServerOptions, "dataDir">> = {}) {
-      const app = buildServer({ ...deployment, ...overrides, dataDir })
-      apps.push(app)
-      return app
-    },
   }
-}
+});
 
-function auth(principal = deployment.principalId): Record<string, string> {
-  const credentials = Buffer.from(principal + ":" + deployment.password).toString("base64")
-  return { host: "localhost", authorization: "Basic " + credentials }
-}
-
-function create(app: FastifyInstance, payload: object = {}, headers = auth()) {
-  return app.inject({ method: "POST", url: "/api/sessions", headers, payload })
-}
-
-function open(app: FastifyInstance, id: string, headers = auth()) {
-  return app.inject({ method: "GET", url: "/api/sessions/" + id, headers })
-}
-
-function assertSessionSummary(session: SessionSummary, modelId: string): void {
-  assert.match(session.sessionId, UUID_PATTERN)
-  assert.match(session.createdAt, UTC_TIMESTAMP_PATTERN)
-  assert.deepEqual(session, {
-    sessionId: session.sessionId,
-    title: "新会话",
-    createdAt: session.createdAt,
-    environment: { modelId },
-  })
-}
-
-async function createSession(
-  app: FastifyInstance,
-  modelId = deployment.defaultModel.modelId,
-): Promise<SessionSummary> {
-  const response = await create(app)
-  assert.equal(response.statusCode, 201)
-  const session = response.json<SessionSummary>()
-  assertSessionSummary(session, modelId)
-  assert.equal(response.headers.location, "/api/sessions/" + session.sessionId)
-  const opened = await open(app, session.sessionId)
-  assert.equal(opened.statusCode, 200)
-  const detail = opened.json<SessionDetail>()
-  assert.deepEqual(
-    {
-      sessionId: detail.sessionId,
-      title: detail.title,
-      createdAt: detail.createdAt,
-      environment: detail.environment,
-      messages: detail.messages,
-      runs: detail.runs,
-    },
-    { ...session, messages: [], runs: [] },
-  )
-  return session
-}
-
-async function list(app: FastifyInstance, headers = auth()): Promise<readonly SessionSummary[]> {
-  const response = await app.inject({ method: "GET", url: "/api/sessions", headers })
-  assert.equal(response.statusCode, 200)
-  return response.json<SessionListResult>().sessions
-}
-
-function tableColumns(database: DatabaseSync, table: "principals" | "sessions"): string[] {
-  return database.prepare("PRAGMA table_info(" + table + ")").all().map((row) => String(row.name))
-}
-
-test("完整 v1 数据库迁移后保留旧会话和非秘密运行环境", async (t) => {
-  const { dataDir, start } = await fixture(t)
-  const privateDir = join(dataDir, "private")
-  const workspaceRoot = join(dataDir, "workspaces")
-  const sessionId = randomUUID()
-  const workspace = join(workspaceRoot, sessionId)
-  await Promise.all([
-    mkdir(privateDir, { recursive: true }),
-    mkdir(workspace, { recursive: true }),
-  ])
-
-  const database = new DatabaseSync(join(privateDir, "product.sqlite"))
+test("提交已生效但响应丢失时按原请求回读同一会话", async () => {
+  const dataDir = tempDir();
+  const storage = openStorage(dataDir);
+  const store = new SessionStore(storage.db);
+  let loseResponse = true;
+  const app = createHttpApp({
+    create: (request) =>
+      createSession(
+        {
+          store,
+          runtime: {
+            build: (id: string) =>
+              buildSnapshot({ principalRef: "local", modelRef: MODEL, systemPrompt: "", dataDir }, id),
+          },
+          host: { start: startHost },
+          afterCommit: () => {
+            if (loseResponse) {
+              loseResponse = false;
+              throw new Error("response lost");
+            }
+          },
+        },
+        request,
+      ),
+    read: (id) => readSession(store, id),
+  });
+  await app.listen({ port: 0, host: "127.0.0.1" });
+  const url = `http://127.0.0.1:${(app.server.address() as AddressInfo).port}`;
   try {
-    database.exec(`
-      CREATE TABLE principals (
-        principal_id TEXT PRIMARY KEY,
-        can_create INTEGER NOT NULL CHECK (can_create IN (0, 1)),
-        can_read INTEGER NOT NULL CHECK (can_read IN (0, 1))
-      ) STRICT;
-      CREATE TABLE model_config_versions (
-        config_id TEXT NOT NULL,
-        version TEXT NOT NULL,
-        config_json TEXT NOT NULL CHECK (json_valid(config_json)),
-        status TEXT NOT NULL CHECK (status IN ('available', 'unavailable')),
-        PRIMARY KEY (config_id, version)
-      ) STRICT;
-      CREATE TABLE system_prompt_versions (
-        prompt_id TEXT NOT NULL,
-        version TEXT NOT NULL,
-        content_ref TEXT NOT NULL,
-        content_digest TEXT NOT NULL,
-        content BLOB NOT NULL,
-        PRIMARY KEY (prompt_id, version)
-      ) STRICT;
-      CREATE TABLE workspaces (
-        workspace_id TEXT PRIMARY KEY,
-        write_domain_ref TEXT NOT NULL UNIQUE,
-        root_path TEXT NOT NULL UNIQUE,
-        device TEXT NOT NULL,
-        inode TEXT NOT NULL,
-        UNIQUE (workspace_id, write_domain_ref),
-        UNIQUE (device, inode)
-      ) STRICT;
-      CREATE TABLE environment_snapshots (
-        snapshot_id TEXT PRIMARY KEY,
-        session_id TEXT NOT NULL UNIQUE,
-        principal_id TEXT NOT NULL REFERENCES principals(principal_id),
-        workspace_id TEXT NOT NULL,
-        write_domain_ref TEXT NOT NULL,
-        model_config_id TEXT NOT NULL,
-        model_version TEXT NOT NULL,
-        prompt_id TEXT NOT NULL,
-        prompt_version TEXT NOT NULL,
-        snapshot_json TEXT NOT NULL CHECK (json_valid(snapshot_json)),
-        UNIQUE (snapshot_id, session_id, principal_id, workspace_id),
-        FOREIGN KEY (workspace_id, write_domain_ref) REFERENCES workspaces(workspace_id, write_domain_ref),
-        FOREIGN KEY (model_config_id, model_version) REFERENCES model_config_versions(config_id, version),
-        FOREIGN KEY (prompt_id, prompt_version) REFERENCES system_prompt_versions(prompt_id, version)
-      ) STRICT;
-      CREATE TABLE sessions (
-        session_id TEXT PRIMARY KEY,
-        principal_id TEXT NOT NULL REFERENCES principals(principal_id),
-        snapshot_id TEXT NOT NULL UNIQUE,
-        host_session_ref TEXT NOT NULL UNIQUE,
-        checkpoint_ref TEXT NOT NULL UNIQUE,
-        workspace_id TEXT NOT NULL UNIQUE REFERENCES workspaces(workspace_id),
-        created_at TEXT NOT NULL,
-        latch_state TEXT NOT NULL DEFAULT 'released',
-        grant_revision INTEGER NOT NULL CHECK (grant_revision > 0),
-        UNIQUE (session_id, principal_id),
-        FOREIGN KEY (snapshot_id, session_id, principal_id, workspace_id)
-          REFERENCES environment_snapshots(snapshot_id, session_id, principal_id, workspace_id)
-      ) STRICT;
-      CREATE TABLE session_grants (
-        session_id TEXT NOT NULL,
-        principal_id TEXT NOT NULL,
-        grant_revision INTEGER NOT NULL CHECK (grant_revision > 0),
-        can_read INTEGER NOT NULL CHECK (can_read IN (0, 1)),
-        creation_authorization TEXT NOT NULL UNIQUE,
-        expires_at INTEGER NOT NULL,
-        PRIMARY KEY (session_id, grant_revision),
-        FOREIGN KEY (session_id, principal_id) REFERENCES sessions(session_id, principal_id)
-      ) STRICT;
-      CREATE INDEX sessions_by_principal ON sessions(principal_id, created_at, session_id);
-      PRAGMA user_version = 1;
-    `)
+    const lost = await post(url, "req-lost");
+    assert.equal(lost.status, 500);
+    assert.equal(store.count(), 1);
 
-    database.prepare("INSERT INTO principals VALUES (?, 1, 1)").run(deployment.principalId)
-    database.prepare("INSERT INTO model_config_versions VALUES (?, ?, ?, ?)").run(
-      "legacy-model",
-      "1",
-      JSON.stringify({ modelId: "legacy-model-id", baseUrl: "http://127.0.0.1:65534/v1" }),
-      "available",
-    )
-    database.prepare("INSERT INTO system_prompt_versions VALUES (?, ?, ?, ?, ?)").run(
-      "legacy-prompt",
-      "1",
-      "prompt-content",
-      "legacy-digest",
-      Buffer.from("旧系统提示词"),
-    )
-    database.prepare("INSERT INTO workspaces VALUES (?, ?, ?, ?, ?)").run(
-      sessionId,
-      sessionId,
-      workspace,
-      "1",
-      "2",
-    )
-    database.prepare("INSERT INTO environment_snapshots VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(
-      "legacy-snapshot",
-      sessionId,
-      deployment.principalId,
-      sessionId,
-      sessionId,
-      "legacy-model",
-      "1",
-      "legacy-prompt",
-      "1",
-      "{}",
-    )
-    database.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").run(
-      sessionId,
-      deployment.principalId,
-      "legacy-snapshot",
-      "host:" + sessionId,
-      "root:" + sessionId,
-      sessionId,
-      "2025-01-02T03:04:05.000Z",
-      "released",
-      1,
-    )
-    database.prepare("INSERT INTO session_grants VALUES (?, ?, ?, ?, ?, ?)").run(
-      sessionId,
-      deployment.principalId,
-      1,
-      1,
-      "legacy-creation-authorization",
-      Date.now() + 10_000,
-    )
+    const replayed = await post(url, "req-lost");
+    assert.equal(replayed.status, 200);
+    assert.equal(replayed.body.created, false);
+    assert.equal(store.count(), 1);
+
+    const opened = await get(url, replayed.body.session.sessionId);
+    assert.equal(opened.status, 200);
+    assert.equal(
+      opened.body.host.transcriptSessionId,
+      replayed.body.session.checkpoint.transcriptSessionId,
+    );
   } finally {
-    database.close()
+    await app.close();
+    store.close();
   }
+});
 
-  const app = start()
-  const opened = await open(app, sessionId)
-  assert.equal(opened.statusCode, 200)
-  assert.deepEqual(opened.json<SessionDetail>(), {
-    sessionId,
-    title: "新会话",
-    createdAt: "2025-01-02T03:04:05.000Z",
-    environment: { modelId: "legacy-model-id" },
-    messages: [],
-    runs: [],
-  })
-
-  const migrated = new DatabaseSync(join(privateDir, "product.sqlite"))
+test("第二个写入者不能进入可写状态，首个进程继续可用", async () => {
+  const dataDir = tempDir();
+  const service = await testService(dataDir);
   try {
-    assert.equal(migrated.prepare("PRAGMA user_version").get()?.user_version, 4)
-    assert.deepEqual(
-      migrated
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
-        .all()
-        .map((row) => String(row.name)),
-      ["messages", "principals", "runs", "sessions"],
-    )
-    assert.deepEqual(migrated.prepare("PRAGMA foreign_key_check").all(), [])
-    assert.deepEqual(
-      { ...migrated.prepare("SELECT * FROM sessions WHERE session_id = ?").get(sessionId) },
-      {
-        session_id: sessionId,
-        principal_id: deployment.principalId,
-        title: "新会话",
-        created_at: "2025-01-02T03:04:05.000Z",
-        model_id: "legacy-model-id",
-        api_url: "http://127.0.0.1:65534/v1",
-        workspace,
-        host_session_ref: "host:" + sessionId,
-        checkpoint_ref: "root:" + sessionId,
-        can_read: 1,
+    const main = fileURLToPath(new URL("./main.ts", import.meta.url));
+    const second = spawnSync(process.execPath, [main], {
+      encoding: "utf8",
+      timeout: 20_000,
+      env: {
+        ...process.env,
+        PORT: "0",
+        YAGENT_DATA_DIR: dataDir,
+        YAGENT_MODEL: "test-model",
+        YAGENT_API_URL: "http://127.0.0.1:1/v1",
       },
-    )
+    });
+    assert.notEqual(second.status, 0);
+    assert.match(second.stderr, /写互斥/);
+
+    const created = await post(service.url, "req-after-second");
+    assert.equal(created.status, 201);
+    assert.equal((await get(service.url, created.body.session.sessionId)).status, 200);
   } finally {
-    migrated.close()
+    await service.close();
   }
-})
+});
 
-test("认证后按权限创建无秘密摘要，并从已提交记录打开", async (t) => {
-  const { start, databasePath, workspaces } = await fixture(t)
-  const app = start()
+test("旧库拒绝写入，本服务库重启后可重开且不重复", async () => {
+  const legacyDir = tempDir();
+  const foreign = new DatabaseSync(path.join(legacyDir, "yagent.db"));
+  foreign.exec("CREATE TABLE foreign_table (id INTEGER PRIMARY KEY)");
+  foreign.close();
+  writeFileSync(path.join(legacyDir, "foreign.marker"), "legacy", "utf8");
+  await assert.rejects(testService(legacyDir), /拒绝|不匹配|无法识别/);
 
-  const unauthenticated = await create(app, {}, { ...auth(), authorization: "" })
-  assert.equal(unauthenticated.statusCode, 401)
-  assert.equal(unauthenticated.headers["www-authenticate"], 'Basic realm="yagent-local"')
-  assert.equal(unauthenticated.json<ProductError>().code, "unauthenticated")
-  const crossOrigin = await create(app, {}, { ...auth(), origin: "http://other.invalid" })
-  assert.equal(crossOrigin.statusCode, 403)
-  assert.equal(crossOrigin.json<ProductError>().code, "authorization-denied")
+  const dataDir = tempDir();
+  const first = await testService(dataDir);
+  const created = await post(first.url, "req-restart");
+  await first.close();
 
-  for (const payload of [{ principalId: "owner-b" }, { contextSelections: {} }, []]) {
-    const invalid = await create(app, payload)
-    assert.equal(invalid.statusCode, 400)
-    assert.equal(invalid.json<ProductError>().code, "invalid-input")
-  }
-  assert.deepEqual(await list(app), [])
-
-  const session = await createSession(app)
-  assert.deepEqual(await list(app), [session])
-
-  const database = new DatabaseSync(databasePath)
+  const second = await testService(dataDir);
   try {
-    database.prepare("UPDATE principals SET can_create = 0 WHERE principal_id = ?").run(deployment.principalId)
-    const denied = await create(app)
-    assert.equal(denied.statusCode, 403)
-    assert.equal(denied.json<ProductError>().code, "authorization-denied")
-    assert.deepEqual(await workspaces(), [session.sessionId])
-    assert.deepEqual(await list(app), [session])
+    const reopened = await get(second.url, created.body.session.sessionId);
+    assert.equal(reopened.status, 200);
+    assert.equal(reopened.body.checkpoint.transcriptSessionId, created.body.session.checkpoint.transcriptSessionId);
+    assert.equal(reopened.body.snapshotDigest, created.body.session.snapshotDigest);
+
+    const replayed = await post(second.url, "req-restart");
+    assert.equal(replayed.body.created, false);
+    assert.equal(replayed.body.session.sessionId, created.body.session.sessionId);
+    assert.equal(second.store.count(), 1);
   } finally {
-    database.close()
+    await second.close();
   }
-})
-
-test("sessions 插入失败时整体回滚，移除故障后可原子提交", async (t) => {
-  const { start, databasePath, dataDir, workspaces } = await fixture(t)
-  const app = start()
-  const database = new DatabaseSync(databasePath)
-  try {
-    assert.deepEqual(
-      database
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
-        .all()
-        .map((row) => String(row.name)),
-      ["messages", "principals", "runs", "sessions"],
-    )
-    assert.deepEqual(tableColumns(database, "principals"), [
-      "principal_id",
-      "can_create",
-      "can_read",
-    ])
-    assert.deepEqual(tableColumns(database, "sessions"), [
-      "session_id",
-      "principal_id",
-      "title",
-      "created_at",
-      "model_id",
-      "api_url",
-      "workspace",
-      "host_session_ref",
-      "checkpoint_ref",
-      "can_read",
-    ])
-    const principal = database
-      .prepare("SELECT * FROM principals WHERE principal_id = ?")
-      .get(deployment.principalId)
-    assert.ok(principal)
-    assert.deepEqual(
-      { ...principal },
-      {
-        principal_id: deployment.principalId,
-        can_create: 1,
-        can_read: 1,
-      },
-    )
-
-    database.exec(`
-      CREATE TRIGGER fail_session_creation BEFORE INSERT ON sessions
-      BEGIN SELECT RAISE(ABORT, 'injected'); END;
-    `)
-    const failed = await create(app)
-    assert.equal(failed.statusCode, 503)
-    assert.equal(failed.json<ProductError>().code, "storage-unavailable")
-    assert.deepEqual(await list(app), [])
-    assert.equal(database.prepare("SELECT count(*) AS count FROM sessions").get()?.count, 0)
-    assert.deepEqual(await workspaces(), [])
-
-    database.exec("DROP TRIGGER fail_session_creation")
-    const session = await createSession(app)
-    const saved = database.prepare("SELECT * FROM sessions WHERE session_id = ?").get(session.sessionId)
-    assert.ok(saved)
-    assert.equal(saved.session_id, session.sessionId)
-    assert.equal(saved.principal_id, deployment.principalId)
-    assert.equal(saved.title, "新会话")
-    assert.equal(saved.created_at, session.createdAt)
-    assert.equal(saved.model_id, session.environment.modelId)
-    assert.equal(saved.api_url, deployment.defaultModel.apiUrl)
-    assert.equal(saved.workspace, join(dataDir, "workspaces", session.sessionId))
-    assert.match(String(saved.host_session_ref), HOST_SESSION_REFERENCE_PATTERN)
-    assert.match(String(saved.checkpoint_ref), CHECKPOINT_REFERENCE_PATTERN)
-    assert.equal(saved.can_read, 1)
-    assert.deepEqual(await workspaces(), [session.sessionId])
-  } finally {
-    database.close()
-  }
-})
-
-test("提交和回滚同时失败后隔离连接，重启后无未提交会话", async (t) => {
-  const { start, workspaces } = await fixture(t)
-  const app = start()
-  const exec = DatabaseSync.prototype.exec
-  const failures = new Set(["COMMIT", "ROLLBACK"])
-  // 其他 SQLite 操作仍使用真实连接，保留会话写入后的活动事务。
-  DatabaseSync.prototype.exec = function (sql) {
-    if (failures.delete(sql)) throw new Error("injected " + sql + " failure")
-    exec.call(this, sql)
-  }
-  try {
-    const failed = await create(app)
-    assert.equal(failed.statusCode, 503)
-    assert.equal(failed.json<ProductError>().code, "storage-unavailable")
-    assert.equal(failures.size, 0)
-    const [unconfirmedWorkspace] = await workspaces()
-    assert.ok(unconfirmedWorkspace)
-    for (const response of [
-      await app.inject({ method: "GET", url: "/api/sessions", headers: auth() }),
-      await open(app, unconfirmedWorkspace),
-      await create(app),
-    ]) {
-      assert.equal(response.statusCode, 503)
-      assert.equal(response.json<ProductError>().code, "storage-unavailable")
-    }
-  } finally {
-    DatabaseSync.prototype.exec = exec
-  }
-
-  await app.close()
-  const restarted = start()
-  assert.deepEqual(await list(restarted), [])
-  await createSession(restarted)
-})
-
-test("重启后保留旧模型，新会话使用当前默认模型，其他主体无法读取", async (t) => {
-  const { start } = await fixture(t)
-  let app = start()
-  const original = await createSession(app, deployment.defaultModel.modelId)
-  await app.close()
-
-  const replacementModel = {
-    modelId: "fixture-model-v2",
-    apiUrl: "http://127.0.0.1:65535/v1",
-    apiKey: "fixture-api-key-v2",
-  }
-  app = start({
-    defaultModel: replacementModel,
-  })
-  const opened = await open(app, original.sessionId)
-  assert.equal(opened.statusCode, 200)
-  const detail = opened.json<SessionDetail>()
-  assert.deepEqual(
-    {
-      sessionId: detail.sessionId,
-      title: detail.title,
-      createdAt: detail.createdAt,
-      environment: detail.environment,
-      messages: detail.messages,
-      runs: detail.runs,
-    },
-    { ...original, messages: [], runs: [] },
-  )
-  const rotated = await createSession(app, replacementModel.modelId)
-  assert.equal(original.environment.modelId, deployment.defaultModel.modelId)
-  assert.equal(rotated.environment.modelId, replacementModel.modelId)
-  assert.deepEqual(await list(app), [original, rotated])
-  await app.close()
-
-  app = start({ principalId: "owner-b" })
-  const headers = auth("owner-b")
-  assert.deepEqual(await list(app, headers), [])
-  const hidden = await open(app, original.sessionId, headers)
-  const missing = await open(app, randomUUID(), headers)
-  assert.equal(hidden.statusCode, 404)
-  assert.equal(missing.statusCode, 404)
-  assert.deepEqual(hidden.json<ProductError>(), missing.json<ProductError>())
-})
+});

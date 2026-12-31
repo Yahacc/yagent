@@ -1,148 +1,88 @@
-/** 当前主体获准查看的会话摘要。 */
-export interface SessionSummary {
-  /** 服务端分配的会话标识。 */
-  sessionId: string
-  /** 会话列表和详情中的显示标题。 */
-  title: string
-  /** 会话创建时刻，使用 UTC RFC 3339。 */
-  createdAt: string
-  /** 浏览器可见的模型标识。 */
-  environment: {
-    /** 会话使用的模型标识。 */
-    modelId: string
-  }
+/** 会话标识：服务端生成的稳定标识，客户端只用它读取会话。 */
+export type SessionId = string;
+
+/** 模型非秘密引用：可以进入快照与日志，不含任何凭据。 */
+export interface ModelRef {
+  /** 模型标识，例如 `group/worker`。 */
+  id: string;
+  /** pi-ai 的协议标识，例如 `openai-completions`。 */
+  api: string;
+  /** 模型服务地址，不含凭据。 */
+  baseUrl: string;
 }
 
-/** 产品记录中的一条对话消息。 */
-export interface ConversationMessage {
-  /** 服务端分配的消息标识。 */
-  messageId: string
-  /** 消息作者。 */
-  role: "user" | "assistant"
-  /** 已提交的文本正文。 */
-  text: string
-  /** 消息受理或提交时刻，使用 UTC RFC 3339。 */
-  createdAt: string
-  /** 产生该消息的运行。 */
-  runId: string
+/** 运行环境快照：会话创建时锁定，活动会话中不静默替换。 */
+export interface RuntimeSnapshot {
+  /** 快照结构版本；不兼容的旧快照必须拒绝使用。 */
+  version: 1;
+  /** 会话归属的本地可信主体，由服务端确定，不采信客户端输入。 */
+  principalRef: string;
+  /** 锁定的模型引用。 */
+  modelRef: ModelRef;
+  /** 系统提示词；空字符串表示未配置。 */
+  systemPrompt: string;
+  /** 会话工作区绝对路径，PI 宿主与后续工具在此工作。 */
+  workspaceDir: string;
+  /** PI 宿主私有配置目录。 */
+  agentDir: string;
+  /** PI 宿主 transcript 目录。 */
+  transcriptDir: string;
+  /** 模型可见工具引用；第一版为空。 */
+  toolRefs: string[];
 }
 
-/** 一次文本运行的已提交摘要。 */
-export interface RunSummary {
-  /** 服务端分配的运行标识。 */
-  runId: string
-  /** 受理时保存的用户消息。 */
-  userMessageId: string
-  /** 预分配的助手消息。 */
-  assistantMessageId: string
-  /** 当前运行状态。 */
-  status: "running" | "completed" | "failed"
-  /** 受理时刻，使用 UTC RFC 3339。 */
-  startedAt: string
-  /** 终态提交时刻，使用 UTC RFC 3339。 */
-  finishedAt?: string
-  /** 模型运行失败时的公开错误码。 */
-  errorCode?: string
-  /** 模型运行失败时可安全展示的说明。 */
-  error?: string
+/** PI 宿主引用：指向该会话的宿主 transcript 实例，由 pi-adaptor 产生。 */
+export interface HostRef {
+  /** 宿主适配器标识与版本，用于恢复时校验。 */
+  adapter: string;
+  /** 宿主 transcript 会话标识。 */
+  transcriptSessionId: string;
+  /** 宿主 transcript 目录。 */
+  transcriptDir: string;
 }
 
-/** 打开会话时按产品顺序返回的已提交记录。 */
-export interface SessionDetail extends SessionSummary {
-  /** 用户输入及成功提交的助手回复。 */
-  messages: readonly ConversationMessage[]
-  /** 已受理的运行。 */
-  runs: readonly RunSummary[]
+/** 已确认检查点：产品认可的恢复位置，未确认的宿主候选检查点不能进入此处。 */
+export interface CheckpointRef {
+  /** 对应的宿主 transcript 会话标识。 */
+  transcriptSessionId: string;
+  /** 已确认的 transcript 条目数。 */
+  entryCount: number;
+  /** 产品确认时间，ISO 8601。 */
+  confirmedAt: string;
 }
 
-/** 启动新的文本运行时交给 PI 适配器的已确认对话。 */
-export interface SessionRunContext {
-  /** 当前会话标识。 */
-  sessionId: string
-  /** 会话绑定的工作目录。 */
-  workspace: string
-  /** 当前部署系统提示词。 */
-  systemPrompt: string
-  /** 本次新提交的用户正文。 */
-  prompt: string
-  /** 只包含已成功提交的对话轮次。 */
-  messages: readonly ConversationMessage[]
+/** 会话公开视图：只含可对用户展示的事实，不含凭据与内部路径之外的运行对象。 */
+export interface SessionView {
+  /** 会话标识。 */
+  sessionId: SessionId;
+  /** 会话归属的本地可信主体。 */
+  principalRef: string;
+  /** 会话状态；创建成功即可打开，第一版只有 `open`。 */
+  status: "open";
+  /** 创建时间，ISO 8601。 */
+  createdAt: string;
+  /** 锁定的运行环境快照。 */
+  snapshot: RuntimeSnapshot;
+  /** 快照内容摘要，用于核对快照未被替换。 */
+  snapshotDigest: string;
+  /** PI 宿主引用。 */
+  host: HostRef;
+  /** 初始已确认检查点。 */
+  checkpoint: CheckpointRef;
 }
 
-/** 启动一次文本运行并向产品层报告增量。 */
-export type RunTextAgent = (
-  context: SessionRunContext,
-  onTextDelta: (delta: string) => void,
-) => Promise<{ text: string }>
-
-/** UI Message Stream 中承载的会话与运行状态。 */
-export interface ConversationMessageMetadata {
-  /** 消息所属会话。 */
-  sessionId?: string
-  /** 消息所属运行。 */
-  runId?: string
-  /** 首个用户消息。 */
-  userMessageId?: string
-  /** 终态片段携带的已提交运行结果。 */
-  outcome?: RunSummary
+/** 创建会话请求：`requestKey` 为客户端稳定请求标识，用于提交确认丢失后的回读。 */
+export interface CreateSessionRequest {
+  /** 稳定请求标识；同一标识重复提交返回同一会话。 */
+  requestKey: string;
+  /** 会话标题，可选，第一版仅记录长度约束。 */
+  title?: string;
 }
 
-/** 一次文本运行从受理到结算的业务事件。 */
-export type RunChunk =
-  | {
-    /** 用户消息和唯一助手消息已随运行受理提交。 */
-    type: "run-started"
-    sessionId: string
-    runId: string
-    userMessageId: string
-    assistantMessageId: string
-  }
-  | {
-    /** 助手文本段开始。 */
-    type: "text-start"
-    partId: string
-  }
-  | {
-    /** 助手文本段新增内容。 */
-    type: "text-delta"
-    partId: string
-    delta: string
-  }
-  | {
-    /** 助手文本段结束。 */
-    type: "text-end"
-    partId: string
-  }
-  | {
-    /** 运行终态已提交。 */
-    type: "run-ended"
-    outcome: RunSummary
-  }
-  | {
-    /** 存储故障导致终态无法确认。 */
-    type: "storage-unavailable"
-  }
-
-/** 会话列表响应。 */
-export interface SessionListResult {
-  /** 按创建时刻和会话标识稳定排序的可见会话。 */
-  sessions: readonly SessionSummary[]
-}
-
-/** HTTP 调用的默认会话用例。 */
-export interface SessionApplicationPort {
-  /** 为可信主体创建并原子提交默认会话。 */
-  createSession(principalId: string): SessionSummary
-  /** 列出当前主体有权读取的会话。 */
-  listSessions(principalId: string): readonly SessionSummary[]
-  /** 打开当前主体有权读取的会话及已提交历史。 */
-  openSession(principalId: string, sessionId: string): SessionDetail
-  /** 查询当前主体有权读取的单个运行。 */
-  getRun(principalId: string, sessionId: string, runId: string): RunSummary
-  /** 受理运行并返回独立于 HTTP 订阅的业务事件。 */
-  startRun(
-    principalId: string,
-    sessionId: string,
-    text: string,
-  ): AsyncIterable<RunChunk>
+/** 创建会话结果：`created` 为 false 表示按 `requestKey` 回读到已提交会话。 */
+export interface CreateSessionResult {
+  /** 本次请求是否新建了会话。 */
+  created: boolean;
+  /** 会话公开视图。 */
+  session: SessionView;
 }

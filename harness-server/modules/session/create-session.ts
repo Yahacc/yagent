@@ -1,129 +1,110 @@
-import { randomUUID } from "node:crypto"
+import { randomUUID } from "node:crypto";
 import type {
-  CreateHostSession,
-  HostSessionRefs,
-  ModelConfigRef,
-  RunSummary,
-  RunTextAgent,
-  RuntimeEnvironmentSnapshot,
-  SessionApplicationPort,
-  SessionDetail,
-  SessionSummary,
-} from "../../../contracts/index.ts"
-import { ProductFailure } from "../../product-error.ts"
-import {
-  startTextRun,
-  type TextRunStore,
-} from "./start-text-run.ts"
+  CreateSessionRequest,
+  CreateSessionResult,
+  RuntimeSnapshot,
+  SessionView,
+} from "../../../contracts/session.ts";
+import type { BuiltSnapshot } from "../agent-runtime/build-snapshot.ts";
+import type { StartedHost } from "../../../pi-adaptor/host.ts";
+import type { SessionStore } from "../../storage/session-store.ts";
 
-/** 随会话一起提交的内部创建记录。 */
-export interface NewSessionRecord {
-  /** 由服务端认证的会话所有者。 */
-  principalId: string
-  /** 本次预分配的会话标识。 */
-  sessionId: string
-  /** 保存和展示的会话标题。 */
-  title: string
-  /** 创建时刻，使用 UTC RFC 3339。 */
-  createdAt: string
-  /** 会话所用的模型和工作目录。 */
-  environment: RuntimeEnvironmentSnapshot
-  /** PI Host 会话及其初始检查点。 */
-  host: HostSessionRefs
-}
+/** 请求不合法：缺少稳定请求标识或字段超限。 */
+export class InvalidRequestError extends Error {
+  /** 稳定的错误编码，供 HTTP 层映射为 400。 */
+  readonly code = "INVALID_REQUEST";
 
-/** 创建会话需要的工作目录、原子写入及授权查询。 */
-export interface SessionStore {
-  /** 校验创建权限并预备会话的独立工作目录。 */
-  prepareWorkspace(principalId: string, sessionId: string): string
-  /** 已确认未提交时，移除新建的空目录。 */
-  discardWorkspace(sessionId: string): void
-  /** 复核创建权限并原子提交会话。 */
-  commitSession(record: NewSessionRecord): SessionSummary
-  /** 查询获准读取的会话及已提交历史。 */
-  findSessionDetail(principalId: string, sessionId: string): SessionDetail | undefined
-  /** 查询获准读取的单个运行。 */
-  findRun(principalId: string, sessionId: string, runId: string): RunSummary | undefined
-  /** 列出当前主体获准读取的会话。 */
-  listSessions(principalId: string): SessionSummary[]
-}
-
-export interface SessionApplication extends SessionApplicationPort {
-  /** 等待所有已受理后台运行完成结算。 */
-  waitForRuns(): Promise<void>
-}
-
-export function createSessionApplication(
-  store: SessionStore & TextRunStore,
-  createHostSession: CreateHostSession,
-  defaultModel: ModelConfigRef,
-  systemPrompt: string,
-  runTextAgent: RunTextAgent,
-): SessionApplication {
-  const { modelId, apiUrl } = defaultModel
-  const pendingRuns = new Set<Promise<void>>()
-  return {
-    createSession(principalId) {
-      const sessionId = randomUUID()
-      const workspace = store.prepareWorkspace(principalId, sessionId)
-      try {
-        let host: HostSessionRefs
-        try {
-          host = createHostSession(sessionId, workspace)
-        } catch (cause) {
-          throw new ProductFailure("host-unavailable", { cause })
-        }
-        return store.commitSession({
-          principalId,
-          sessionId,
-          title: "新会话",
-          createdAt: new Date().toISOString(),
-          environment: { modelId, apiUrl, workspace },
-          host,
-        })
-      } catch (error) {
-        try {
-          store.discardWorkspace(sessionId)
-        } catch (cleanupError) {
-          throw new ProductFailure("storage-unavailable", {
-            cause: new AggregateError([error, cleanupError], "会话创建失败，工作区无法安全回收。"),
-          })
-        }
-        throw error
-      }
-    },
-    listSessions: store.listSessions,
-    openSession(principalId, sessionId) {
-      const session = store.findSessionDetail(principalId, sessionId)
-      if (!session) throw new ProductFailure("session-not-found")
-      return session
-    },
-    getRun(principalId, sessionId, runId) {
-      const run = store.findRun(principalId, sessionId, runId)
-      if (!run) throw new ProductFailure("run-not-found")
-      return run
-    },
-    startRun(principalId, sessionId, text) {
-      const run = startTextRun(
-        store,
-        runTextAgent,
-        defaultModel,
-        systemPrompt,
-        principalId,
-        sessionId,
-        text,
-      )
-      pendingRuns.add(run.settlement)
-      void run.settlement.then(
-        () => pendingRuns.delete(run.settlement),
-        () => pendingRuns.delete(run.settlement),
-      )
-      return run.chunks
-    },
-    async waitForRuns() {
-      while (pendingRuns.size > 0) {
-        await Promise.allSettled([...pendingRuns])
-      }
-    },
+  constructor(message: string) {
+    super(message);
+    this.name = "InvalidRequestError";
   }
+}
+
+/** 会话不存在：读取未提交或已清理的会话标识。 */
+export class SessionNotFoundError extends Error {
+  /** 稳定的错误编码，供 HTTP 层映射为 404。 */
+  readonly code = "NOT_FOUND";
+
+  constructor(message: string) {
+    super(message);
+    this.name = "SessionNotFoundError";
+  }
+}
+
+/** 创建会话所需的依赖；测试通过替换其中一项注入受控失败点。 */
+export interface CreateSessionDeps {
+  /** 会话事实的唯一权威存储。 */
+  store: Pick<SessionStore, "insertIfAbsent" | "findByRequestKey">;
+  /** 运行环境装配；纯函数，不产生持久事实。 */
+  runtime: { build(sessionId: string): BuiltSnapshot };
+  /** PI 宿主启动；失败时必须自行清理已分配资源。 */
+  host: { start(snapshot: RuntimeSnapshot): Promise<StartedHost> };
+  /** 提交后回调；仅用于模拟提交已生效但响应丢失的受控场景。 */
+  afterCommit?: () => void;
+}
+
+const REQUEST_KEY_MAX = 200;
+
+/**
+ * 创建会话或按稳定请求标识回读已提交会话。
+ *
+ * 顺序固定为：装配快照 → 启动宿主 → 单语句提交 → 释放宿主。
+ * 提交前任一步失败都不会留下可见会话；提交成功后响应丢失时，同标识请求回读同一事实。
+ */
+export async function createSession(
+  deps: CreateSessionDeps,
+  request: CreateSessionRequest,
+): Promise<CreateSessionResult> {
+  const requestKey = request.requestKey?.trim() ?? "";
+  if (!requestKey || requestKey.length > REQUEST_KEY_MAX) {
+    throw new InvalidRequestError(`requestKey 必填且不超过 ${REQUEST_KEY_MAX} 个字符`);
+  }
+
+  const existing = deps.store.findByRequestKey(requestKey);
+  if (existing) return { created: false, session: existing };
+
+  const sessionId = randomUUID();
+  const built = deps.runtime.build(sessionId);
+
+  let started: StartedHost;
+  try {
+    started = await deps.host.start(built.snapshot);
+  } catch (error) {
+    // 宿主启动失败时目录可能已建立，但没有产品事实，用户看不到任何会话。
+    throw error;
+  }
+
+  const view: SessionView = {
+    sessionId,
+    principalRef: built.snapshot.principalRef,
+    status: "open",
+    createdAt: new Date().toISOString(),
+    snapshot: built.snapshot,
+    snapshotDigest: built.digest,
+    host: started.ref,
+    checkpoint: started.checkpoint,
+  };
+
+  try {
+    const inserted = deps.store.insertIfAbsent(view, requestKey);
+    if (!inserted) {
+      // 并发提交同标识时以先提交者为准，本次准备的宿主直接释放。
+      const winner = deps.store.findByRequestKey(requestKey);
+      if (!winner) throw new Error("同标识会话提交失败且无法回读");
+      return { created: false, session: winner };
+    }
+  } finally {
+    started.dispose();
+  }
+
+  // 宿主在提交后即释放；后续运行从已确认检查点重建。
+  deps.afterCommit?.();
+  return { created: true, session: view };
+}
+
+/** 读取已提交会话；不存在时明确失败，不凭空创建。 */
+export function readSession(store: Pick<SessionStore, "get">, sessionId: string): SessionView {
+  const session = store.get(sessionId);
+  if (!session) throw new SessionNotFoundError(`会话 ${sessionId} 不存在`);
+  return session;
 }

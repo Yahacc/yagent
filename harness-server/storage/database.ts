@@ -1,0 +1,81 @@
+import { existsSync, mkdirSync } from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+
+/** 当前产品库结构版本；结构变化必须伴随显式迁移判断，不能静默覆盖。 */
+export const SCHEMA_VERSION = 1;
+
+/** 旧库或未知结构的数据库：拒绝写入，交由人决定兼容、迁移或改用新目录。 */
+export class LegacyDataError extends Error {
+  /** 稳定的错误编码，供 HTTP 层映射为可识别的拒绝原因。 */
+  readonly code = "LEGACY_DATA";
+
+  constructor(message: string) {
+    super(message);
+    this.name = "LegacyDataError";
+  }
+}
+
+/** 打开的数据目录：调用方负责在关闭服务时释放。 */
+export interface Storage {
+  /** 同步 SQLite 连接；写入必须在显式事务内完成。 */
+  readonly db: DatabaseSync;
+  /** 关闭连接，释放文件句柄。 */
+  close(): void;
+}
+
+/**
+ * 打开数据目录中的产品库。
+ *
+ * 既有目录若存在无法识别版本的产品库，直接拒绝，不做自动迁移、不覆盖旧文件；
+ * 只有结构版本一致时才继续写入。
+ */
+export function openStorage(dataDir: string): Storage {
+  mkdirSync(dataDir, { recursive: true });
+  const file = path.join(dataDir, "yagent.db");
+
+  if (existsSync(file)) {
+    assertOwnedSchema(file);
+  }
+
+  const db = new DatabaseSync(file);
+  db.exec("PRAGMA journal_mode = WAL");
+  db.exec("PRAGMA foreign_keys = ON");
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS schema_meta (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS sessions (
+      id TEXT PRIMARY KEY,
+      request_key TEXT NOT NULL UNIQUE,
+      principal_ref TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      snapshot_json TEXT NOT NULL,
+      snapshot_digest TEXT NOT NULL,
+      host_json TEXT NOT NULL,
+      checkpoint_json TEXT NOT NULL
+    );
+  `);
+  db.prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('version', ?)").run(String(SCHEMA_VERSION));
+
+  return { db, close: () => db.close() };
+}
+
+/** 只读探测既有文件的结构版本，探测不写入任何内容。 */
+function assertOwnedSchema(file: string): void {
+  const probe = new DatabaseSync(file, { readOnly: true });
+  try {
+    const row = probe.prepare("SELECT value FROM schema_meta WHERE key = 'version'").get() as
+      | { value?: string }
+      | undefined;
+    if (row?.value !== String(SCHEMA_VERSION)) {
+      throw new LegacyDataError(`数据目录中的产品库结构版本不匹配：${row?.value ?? "未知"}`);
+    }
+  } catch (error) {
+    if (error instanceof LegacyDataError) throw error;
+    throw new LegacyDataError("数据目录中的产品库无法识别，拒绝写入；请确认兼容、迁移或改用新目录");
+  } finally {
+    probe.close();
+  }
+}
