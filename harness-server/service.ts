@@ -2,12 +2,12 @@ import type { AddressInfo } from "node:net";
 import type { FastifyInstance } from "fastify";
 import type { ModelRef } from "../contracts/session.ts";
 import { createHttpApp } from "./http/app.ts";
-import { buildSnapshot } from "./modules/agent-runtime/build-snapshot.ts";
-import { createSession, readSession } from "./modules/session/create-session.ts";
-import { startHost } from "../pi-adaptor/host.ts";
+import { assertModelRef } from "./modules/agent-runtime/build-snapshot.ts";
+import { createAgentRuntime } from "./modules/agent-runtime/runtime.ts";
+import { createSessionCreator, readSession } from "./modules/session/create-session.ts";
 import { openStorage, type Storage } from "./storage/database.ts";
 import { SessionStore } from "./storage/session-store.ts";
-import { acquireWriterLease, type WriterLease } from "./storage/writer-lease.ts";
+import { acquireWriterLease } from "./storage/writer-lease.ts";
 
 /** 启动服务所需的部署配置。 */
 export interface ServiceConfig {
@@ -25,12 +25,10 @@ export interface ServiceConfig {
   hostname?: string;
 }
 
-/** 已启动的服务：对外地址、存储与关闭入口。 */
+/** 已启动的服务：对外地址与关闭入口。 */
 export interface RunningService {
   /** 公开访问地址，例如 `http://127.0.0.1:3000`。 */
   url: string;
-  /** 产品库入口，仅用于核对原子性等内部事实。 */
-  store: SessionStore;
   /** 停止监听、关闭存储并释放写互斥。 */
   close(): Promise<void>;
 }
@@ -38,10 +36,12 @@ export interface RunningService {
 /**
  * 启动服务组合根。
  *
- * 顺序固定为：取得写互斥 → 打开产品库 → 组装入口 → 监听。
+ * 顺序固定为：校验部署配置 → 取得写互斥 → 打开产品库 → 组装入口 → 监听。
  * 任一步失败都释放已取得的资源，避免残留租约阻塞下次启动。
  */
 export async function startService(config: ServiceConfig): Promise<RunningService> {
+  assertModelRef(config.modelRef);
+
   const lease = acquireWriterLease(config.dataDir);
   let storage: Storage | undefined;
   let app: FastifyInstance | undefined;
@@ -49,33 +49,34 @@ export async function startService(config: ServiceConfig): Promise<RunningServic
   try {
     storage = openStorage(config.dataDir);
     const store = new SessionStore(storage.db);
-    const runtime = {
-      build: (sessionId: string) =>
-        buildSnapshot(
-          {
-            principalRef: config.principalRef,
-            modelRef: config.modelRef,
-            systemPrompt: config.systemPrompt,
-            dataDir: config.dataDir,
-          },
-          sessionId,
-        ),
-    };
+    const runtime = createAgentRuntime({
+      principalRef: config.principalRef,
+      modelRef: config.modelRef,
+      systemPrompt: config.systemPrompt,
+      dataDir: config.dataDir,
+    });
+    const create = createSessionCreator({ store, runtime });
 
     app = createHttpApp({
-      create: (request) => createSession({ store, runtime, host: { start: startHost } }, request),
-      read: (sessionId) => readSession(store, sessionId),
+      create,
+      open: (sessionId) => readSession(store, sessionId),
     });
     await app.listen({ port: config.port, host: config.hostname ?? "127.0.0.1" });
 
-    const address = app.server.address() as AddressInfo;
+    const { port } = app.server.address() as AddressInfo;
+    const hostname = config.hostname ?? "127.0.0.1";
     return {
-      url: `http://${config.hostname ?? "127.0.0.1"}:${address.port}`,
-      store,
+      url: `http://${hostname}:${port}`,
       close: async () => {
-        await app?.close();
-        store.close();
-        lease.release();
+        try {
+          await app?.close();
+        } finally {
+          try {
+            storage?.close();
+          } finally {
+            lease.release();
+          }
+        }
       },
     };
   } catch (error) {

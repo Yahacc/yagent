@@ -34,6 +34,7 @@ export function openStorage(dataDir: string): Storage {
   mkdirSync(dataDir, { recursive: true });
   const file = path.join(dataDir, "yagent.db");
 
+  assertNoLegacyProductData(dataDir);
   if (existsSync(file)) {
     assertOwnedSchema(file);
   }
@@ -41,25 +42,55 @@ export function openStorage(dataDir: string): Storage {
   const db = new DatabaseSync(file);
   db.exec("PRAGMA journal_mode = WAL");
   db.exec("PRAGMA foreign_keys = ON");
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS schema_meta (
-      key TEXT PRIMARY KEY,
-      value TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS sessions (
-      id TEXT PRIMARY KEY,
-      request_key TEXT NOT NULL UNIQUE,
-      principal_ref TEXT NOT NULL,
-      created_at TEXT NOT NULL,
-      snapshot_json TEXT NOT NULL,
-      snapshot_digest TEXT NOT NULL,
-      host_json TEXT NOT NULL,
-      checkpoint_json TEXT NOT NULL
-    );
-  `);
-  db.prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('version', ?)").run(String(SCHEMA_VERSION));
+  initializeSchema(db);
 
   return { db, close: () => db.close() };
+}
+
+/** 建表与写入结构版本在同一事务中完成，避免半初始化库被下次启动判成未知结构。 */
+function initializeSchema(db: DatabaseSync): void {
+  db.exec("BEGIN");
+  try {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS schema_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS sessions (
+        id TEXT PRIMARY KEY,
+        request_key TEXT NOT NULL UNIQUE,
+        principal_ref TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        snapshot_json TEXT NOT NULL,
+        snapshot_digest TEXT NOT NULL,
+        host_json TEXT NOT NULL,
+        checkpoint_json TEXT NOT NULL
+      );
+    `);
+    db.prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('version', ?)").run(
+      String(SCHEMA_VERSION),
+    );
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+/**
+ * 识别既有部署数据。
+ *
+ * 旧版部署把产品库放在 `private/product.sqlite`、工作区放在 `workspaces/`；
+ * 出现这些标记即拒绝写入，不做自动迁移、不覆盖旧目录。
+ */
+function assertNoLegacyProductData(dataDir: string): void {
+  const legacyMarkers = [path.join(dataDir, "private", "product.sqlite"), path.join(dataDir, "workspaces")];
+  const found = legacyMarkers.find((marker) => existsSync(marker));
+  if (found) {
+    throw new LegacyDataError(
+      `数据目录中存在旧版部署数据（${path.relative(dataDir, found)}），拒绝写入；请确认兼容、迁移或改用新目录`,
+    );
+  }
 }
 
 /** 只读探测既有文件的结构版本，探测不写入任何内容。 */

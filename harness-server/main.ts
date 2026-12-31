@@ -8,15 +8,6 @@ const baseUrl = process.env.YAGENT_API_URL?.trim() ?? "";
 const api = process.env.YAGENT_MODEL_API?.trim() || "openai-completions";
 const systemPrompt = process.env.YAGENT_SYSTEM_PROMPT ?? "";
 
-if (!modelId || !baseUrl) {
-  console.error("缺少默认模型配置：请设置 YAGENT_MODEL 与 YAGENT_API_URL");
-  process.exit(1);
-}
-if (!Number.isInteger(port) || port < 0 || port > 65_535) {
-  console.error(`端口不合法：${process.env.PORT}`);
-  process.exit(1);
-}
-
 try {
   const service = await startService({
     dataDir,
