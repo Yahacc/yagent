@@ -3,7 +3,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 /** 当前产品库结构版本；结构变化必须伴随显式迁移判断，不能静默覆盖。 */
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 /** 旧库或未知结构的数据库：拒绝写入，交由人决定兼容、迁移或改用新目录。 */
 export class LegacyDataError extends Error {
@@ -65,6 +65,27 @@ function initializeSchema(db: DatabaseSync): void {
         snapshot_digest TEXT NOT NULL,
         host_json TEXT NOT NULL,
         checkpoint_json TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS runs (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        request_key TEXT NOT NULL,
+        status TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        finished_at TEXT,
+        error_code TEXT,
+        checkpoint_id TEXT,
+        checkpoint_confirmed_at TEXT,
+        UNIQUE (session_id, request_key)
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS one_active_run
+        ON runs (session_id) WHERE status = 'running';
+      CREATE TABLE IF NOT EXISTS run_messages (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        text TEXT NOT NULL,
+        created_at TEXT NOT NULL
       );
     `);
     db.prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('version', ?)").run(

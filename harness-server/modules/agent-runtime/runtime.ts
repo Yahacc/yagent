@@ -1,6 +1,11 @@
 import { rmSync } from "node:fs";
 import type { RuntimeSnapshot } from "../../../contracts/session.ts";
-import { startSessionHost, type StartedHost } from "../../../pi-adaptor/host.ts";
+import {
+  runText,
+  startSessionHost,
+  type StartedHost,
+  type TextRunResult,
+} from "../../../pi-adaptor/host.ts";
 import {
   buildSnapshot,
   sessionRootOf,
@@ -32,6 +37,12 @@ export interface AgentRuntime {
   keep(prepared: PreparedRun): void;
   /** 产品事实未提交：释放宿主并删除本次准备的会话目录。 */
   discard(prepared: PreparedRun): void;
+  /** 从已锁定快照驱动一次文本运行，并实时交付增量。 */
+  startRun(
+    snapshot: RuntimeSnapshot,
+    text: string,
+    onDelta: (delta: string) => void,
+  ): Promise<TextRunResult>;
 }
 
 /** 由部署配置创建运行环境所有者。 */
@@ -57,6 +68,13 @@ export function createAgentRuntime(config: RuntimeConfig): AgentRuntime {
       } finally {
         rmSync(sessionRootOf(config.dataDir, prepared.sessionId), { recursive: true, force: true });
       }
+    },
+    startRun(
+      snapshot: RuntimeSnapshot,
+      text: string,
+      onDelta: (delta: string) => void,
+    ): Promise<TextRunResult> {
+      return runText(snapshot, text, onDelta);
     },
   };
 }

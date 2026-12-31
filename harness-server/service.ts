@@ -5,7 +5,9 @@ import { createHttpApp } from "./http/app.ts";
 import { assertModelRef } from "./modules/agent-runtime/build-snapshot.ts";
 import { createAgentRuntime } from "./modules/agent-runtime/runtime.ts";
 import { createSessionCreator, readSession } from "./modules/session/create-session.ts";
+import { acceptRun, executeRun } from "./modules/session/run-lifecycle.ts";
 import { openStorage, type Storage } from "./storage/database.ts";
+import { RunStore } from "./storage/run-store.ts";
 import { SessionStore } from "./storage/session-store.ts";
 import { acquireWriterLease } from "./storage/writer-lease.ts";
 
@@ -49,6 +51,7 @@ export async function startService(config: ServiceConfig): Promise<RunningServic
   try {
     storage = openStorage(config.dataDir);
     const store = new SessionStore(storage.db);
+    const runStore = new RunStore(storage.db);
     const runtime = createAgentRuntime({
       principalRef: config.principalRef,
       modelRef: config.modelRef,
@@ -60,6 +63,11 @@ export async function startService(config: ServiceConfig): Promise<RunningServic
     app = createHttpApp({
       create,
       open: (sessionId) => readSession(store, sessionId),
+      runs: {
+        accept: (sessionId, request) => acceptRun({ sessions: store, runs: runStore }, sessionId, request),
+        execute: (input, onDelta) => executeRun({ runs: runStore, runtime }, input, onDelta),
+        get: (runId) => runStore.get(runId),
+      },
     });
     await app.listen({ port: config.port, host: config.hostname ?? "127.0.0.1" });
 

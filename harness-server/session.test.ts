@@ -19,6 +19,19 @@ import { acquireWriterLease, WriterLeaseError } from "./storage/writer-lease.ts"
 
 const MODEL = { id: "test-model", api: "openai-completions", baseUrl: "http://127.0.0.1:1/v1" };
 
+/** 会话测试不涉及运行，占位依赖在调用时明确失败。 */
+const unusedRuns = {
+  accept(): never {
+    throw new Error("运行入口未在此测试中使用");
+  },
+  execute(): Promise<never> {
+    return Promise.reject(new Error("运行入口未在此测试中使用"));
+  },
+  get(): null {
+    return null;
+  },
+};
+
 function tempDir(): string {
   return mkdtempSync(path.join(os.tmpdir(), "yagent-test-"));
 }
@@ -101,6 +114,9 @@ test("快照装配、宿主初始化、提交失败都不留下可见会话", as
     },
     keep() {},
     discard() {},
+    startRun() {
+      return Promise.reject(new Error("snapshot failed"));
+    },
   };
 
   let failCommit = true;
@@ -120,6 +136,9 @@ test("快照装配、宿主初始化、提交失败都不留下可见会话", as
           },
           keep() {},
           discard() {},
+          startRun() {
+            return Promise.reject(new Error("host failed"));
+          },
         },
       }),
     },
@@ -147,6 +166,7 @@ test("快照装配、宿主初始化、提交失败都不留下可见会话", as
       const app = createHttpApp({
         create: (request) => item.create(request),
         open: (id) => readSession(store, id),
+        runs: unusedRuns,
       });
       await app.listen({ port: 0, host: "127.0.0.1" });
       const url = `http://127.0.0.1:${(app.server.address() as AddressInfo).port}`;
@@ -183,7 +203,7 @@ test("响应在提交后丢失时，按原请求回读同一会话", async () =>
     dataDir,
   });
   const create = createSessionCreator({ store, runtime });
-  const app = createHttpApp({ create, open: (id) => readSession(store, id) });
+  const app = createHttpApp({ create, open: (id) => readSession(store, id), runs: unusedRuns });
   let loseNextResponse = true;
   app.addHook("onSend", async (request, reply, payload) => {
     if (loseNextResponse && request.method === "POST" && request.url === "/api/sessions") {
