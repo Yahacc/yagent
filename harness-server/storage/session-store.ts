@@ -9,8 +9,6 @@ interface SessionRow {
   request_key: string;
   /** 会话归属的本地可信主体。 */
   principal_ref: string;
-  /** 创建时间，ISO 8601。 */
-  created_at: string;
   /** 内部运行环境快照 JSON，含物理路径，不直接对外返回。 */
   snapshot_json: string;
   /** 快照内容摘要，用于读取时核对未被替换。 */
@@ -51,14 +49,13 @@ export class SessionStore {
     const result = this.db
       .prepare(
         `INSERT OR IGNORE INTO sessions
-           (id, request_key, principal_ref, created_at, snapshot_json, snapshot_digest, host_json, checkpoint_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+           (id, request_key, principal_ref, snapshot_json, snapshot_digest, host_json, checkpoint_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         record.view.sessionId,
         record.requestKey,
         record.view.principalRef,
-        record.view.createdAt,
         JSON.stringify(record.snapshot),
         record.view.snapshot.digest,
         JSON.stringify(record.host),
@@ -83,10 +80,6 @@ export class SessionStore {
     return row ? toStored(row) : null;
   }
 
-  /** 关闭连接，释放文件句柄。 */
-  close(): void {
-    this.db.close();
-  }
 }
 
 /** 由库行还原公开视图与内部事实。 */
@@ -97,16 +90,11 @@ function toStored(row: SessionRow): StoredSession {
     view: {
       sessionId: row.id,
       principalRef: row.principal_ref,
-      status: "open",
-      createdAt: row.created_at,
       snapshot: {
-        version: snapshot.version,
         modelRef: snapshot.modelRef,
-        systemPrompt: snapshot.systemPrompt,
         digest: row.snapshot_digest,
       },
       host: {
-        adapter: host.adapter,
         transcriptSessionId: host.transcriptSessionId,
       },
       checkpoint: JSON.parse(row.checkpoint_json),

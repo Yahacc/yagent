@@ -1,29 +1,25 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { CheckpointRef } from "../../contracts/session.ts";
-import type { RunMessage, RunStatus, RunView } from "../../contracts/run.ts";
+import type { RunMessage, RunMessageRole, RunStatus, RunView } from "../../contracts/run.ts";
 
-/** 库中的运行行：运行状态、输入摘要、终态时间与随成功事务确认的检查点事实。 */
-interface RunRow {
-  /** 运行标识，主键。 */
+/** 还原公开明细所需的运行列。 */
+interface RunViewRow {
+  /** 运行标识。 */
   id: string;
-  /** 所属会话标识。 */
-  session_id: string;
-  /** 会话内稳定请求标识，用于同请求回读。 */
-  request_key: string;
-  /** 用户输入摘要；用于区分同标识换正文的冲突。 */
-  text_hash: string;
   /** 运行状态：running / succeeded / failed。 */
   status: RunStatus;
-  /** 受理时间，ISO 8601。 */
-  created_at: string;
-  /** 结算时间，ISO 8601；运行中为空。 */
-  finished_at: string | null;
-  /** 失败编码；仅失败终态，取值受 CHECK 约束。 */
-  error_code: string | null;
-  /** 公开检查点标识；随成功事务写入。 */
+  /** 公开检查点标识；随成功事务写入，运行中为空。 */
   checkpoint_id: string | null;
-  /** 检查点确认时间，ISO 8601。 */
-  checkpoint_confirmed_at: string | null;
+}
+
+/** 库中的消息行：结算后按写入顺序读出的产品消息。 */
+interface RunMessageRow {
+  /** 消息标识。 */
+  id: string;
+  /** 消息角色。 */
+  role: RunMessageRole;
+  /** 消息正文。 */
+  text: string;
 }
 
 /** 受理输入：新建运行所需的稳定事实。 */
@@ -36,17 +32,18 @@ export interface AcceptRunInput {
   requestKey: string;
   /** 用户输入摘要，用于同标识冲突判定。 */
   textHash: string;
-  /** 受理时间，ISO 8601。 */
-  createdAt: string;
 }
 
 /** 受理结果：受理成功、同请求回读或门闩拒绝。 */
 export type AcceptRunResult =
+  /** 新建运行已占住会话门闩。 */
   | { accepted: true }
+  /** 同一请求标识已受理：回读既有运行，不重复执行。 */
   | { accepted: false; reason: "same-request"; existing: RunView }
+  /** 会话已有活动运行：拒绝并发提交并给出活动运行标识。 */
   | { accepted: false; reason: "busy"; activeRunId: string };
 
-/** 成功提交输入：消息、检查点与结算时间必须同一次事务生效。 */
+/** 成功提交输入：消息、检查点与终态必须同一次事务生效。 */
 export interface SucceedRunInput {
   /** 运行标识。 */
   runId: string;
@@ -58,8 +55,6 @@ export interface SucceedRunInput {
   checkpoint: CheckpointRef;
   /** 公开检查点标识。 */
   checkpointId: string;
-  /** 结算时间，ISO 8601。 */
-  finishedAt: string;
 }
 
 /** 运行与消息的持久化入口。 */
@@ -73,8 +68,8 @@ export class RunStore {
   /** 按会话与请求标识读取既有运行；用于受理前的同请求回读。 */
   findByRequestKey(sessionId: string, requestKey: string): RunView | null {
     const row = this.db
-      .prepare("SELECT * FROM runs WHERE session_id = ? AND request_key = ?")
-      .get(sessionId, requestKey) as RunRow | undefined;
+      .prepare("SELECT id, status, checkpoint_id FROM runs WHERE session_id = ? AND request_key = ?")
+      .get(sessionId, requestKey) as RunViewRow | undefined;
     return row ? this.viewOf(row) : null;
   }
 
@@ -99,10 +94,10 @@ export class RunStore {
     try {
       this.db
         .prepare(
-          `INSERT INTO runs (id, session_id, request_key, text_hash, status, created_at)
-           VALUES (?, ?, ?, ?, 'running', ?)`,
+          `INSERT INTO runs (id, session_id, request_key, text_hash, status)
+           VALUES (?, ?, ?, ?, 'running')`,
         )
-        .run(input.runId, input.sessionId, input.requestKey, input.textHash, input.createdAt);
+        .run(input.runId, input.sessionId, input.requestKey, input.textHash);
       return { accepted: true };
     } catch {
       const active = this.db
@@ -123,18 +118,16 @@ export class RunStore {
     this.db.exec("BEGIN");
     try {
       const insertMessage = this.db.prepare(
-        "INSERT INTO run_messages (id, run_id, role, text, created_at) VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO run_messages (id, run_id, role, text) VALUES (?, ?, ?, ?)",
       );
       for (const message of input.messages) {
-        insertMessage.run(message.messageId, input.runId, message.role, message.text, message.createdAt);
+        insertMessage.run(message.messageId, input.runId, message.role, message.text);
       }
       this.db
         .prepare(
-          `UPDATE runs
-              SET status = 'succeeded', finished_at = ?, checkpoint_id = ?, checkpoint_confirmed_at = ?
-            WHERE id = ? AND status = 'running'`,
+          "UPDATE runs SET status = 'succeeded', checkpoint_id = ? WHERE id = ? AND status = 'running'",
         )
-        .run(input.finishedAt, input.checkpointId, input.checkpoint.confirmedAt, input.runId);
+        .run(input.checkpointId, input.runId);
       this.db
         .prepare("UPDATE sessions SET checkpoint_json = ? WHERE id = ?")
         .run(JSON.stringify(input.checkpoint), input.sessionId);
@@ -145,41 +138,34 @@ export class RunStore {
     }
   }
 
-  /** 提交失败终态；失败细化在 05 议题实现，这里只释放门闩并留最小编码。 */
-  fail(runId: string, errorCode: string, finishedAt: string): void {
+  /** 提交失败终态；只释放会话门闩，失败细化在 05 议题实现。 */
+  fail(runId: string): void {
     this.db
-      .prepare(
-        `UPDATE runs SET status = 'failed', error_code = ?, finished_at = ?
-          WHERE id = ? AND status = 'running'`,
-      )
-      .run(errorCode, finishedAt, runId);
+      .prepare("UPDATE runs SET status = 'failed' WHERE id = ? AND status = 'running'")
+      .run(runId);
   }
 
   /** 读取运行公开明细；不存在时返回 null。 */
   get(runId: string): RunView | null {
-    const row = this.db.prepare("SELECT * FROM runs WHERE id = ?").get(runId) as RunRow | undefined;
+    const row = this.db
+      .prepare("SELECT id, status, checkpoint_id FROM runs WHERE id = ?")
+      .get(runId) as RunViewRow | undefined;
     return row ? this.viewOf(row) : null;
   }
 
-  /** 由库行还原公开明细，并只读取已提交消息。 */
-  private viewOf(row: RunRow): RunView {
+  /** 由库行还原公开明细；消息按写入顺序读取，只含已提交内容。 */
+  private viewOf(row: RunViewRow): RunView {
     const messages = this.db
-      .prepare("SELECT * FROM run_messages WHERE run_id = ? ORDER BY created_at, rowid")
-      .all(row.id) as Array<{ id: string; role: RunMessage["role"]; text: string; created_at: string }>;
+      .prepare("SELECT id, role, text FROM run_messages WHERE run_id = ? ORDER BY rowid")
+      .all(row.id) as unknown as RunMessageRow[];
     return {
       runId: row.id,
-      sessionId: row.session_id,
       status: row.status,
-      createdAt: row.created_at,
-      ...(row.finished_at ? { finishedAt: row.finished_at } : {}),
-      ...(row.checkpoint_id && row.checkpoint_confirmed_at
-        ? { checkpoint: { checkpointId: row.checkpoint_id, confirmedAt: row.checkpoint_confirmed_at } }
-        : {}),
+      ...(row.checkpoint_id ? { checkpoint: { checkpointId: row.checkpoint_id } } : {}),
       messages: messages.map((message) => ({
         messageId: message.id,
         role: message.role,
         text: message.text,
-        createdAt: message.created_at,
       })),
     };
   }

@@ -1,6 +1,3 @@
-/** 会话标识：服务端生成的稳定标识，客户端只用它读取会话。 */
-export type SessionId = string;
-
 /** 模型非秘密引用：可进入快照与日志，不含任何凭据。 */
 export interface ModelRef {
   /** 模型标识，例如 `group/worker`。 */
@@ -31,12 +28,8 @@ export interface RuntimeSnapshot {
 
 /** PI 宿主引用：指向该会话的宿主 transcript 实例，由 pi-adaptor 产生。 */
 export interface HostRef {
-  /** 宿主适配器标识与版本，用于恢复时校验。 */
-  adapter: string;
   /** 宿主 transcript 会话标识。 */
   transcriptSessionId: string;
-  /** 宿主 transcript 目录；仅服务端内部使用。 */
-  transcriptDir: string;
 }
 
 /** 已确认检查点：产品认可的恢复位置，未确认的宿主候选状态不能进入此处。 */
@@ -49,12 +42,8 @@ export interface CheckpointRef {
 
 /** 公开的运行环境摘要：说明锁定内容与摘要，不暴露物理路径。 */
 export interface PublicSnapshot {
-  /** 快照结构版本。 */
-  version: 1;
   /** 锁定的模型引用。 */
   modelRef: ModelRef;
-  /** 锁定的系统提示词。 */
-  systemPrompt: string;
   /** 快照内容摘要，用于核对快照未被替换。 */
   digest: string;
 }
@@ -62,19 +51,13 @@ export interface PublicSnapshot {
 /** 会话公开视图：可直接返回给用户，不含凭据与文件系统路径。 */
 export interface SessionView {
   /** 会话标识。 */
-  sessionId: SessionId;
+  sessionId: string;
   /** 会话归属的本地可信主体。 */
   principalRef: string;
-  /** 会话状态；创建成功即可打开，第一版只有 `open`。 */
-  status: "open";
-  /** 创建时间，ISO 8601。 */
-  createdAt: string;
   /** 锁定的运行环境摘要。 */
   snapshot: PublicSnapshot;
   /** PI 宿主引用摘要。 */
   host: {
-    /** 宿主适配器标识与版本。 */
-    adapter: string;
     /** 宿主 transcript 会话标识。 */
     transcriptSessionId: string;
   };

@@ -23,8 +23,6 @@ export interface ServiceConfig {
   systemPrompt: string;
   /** 监听端口；0 表示由系统分配。 */
   port: number;
-  /** 监听地址，默认仅本机。 */
-  hostname?: string;
 }
 
 /** 已启动的服务：对外地址与关闭入口。 */
@@ -70,12 +68,11 @@ export async function startService(config: ServiceConfig): Promise<RunningServic
         get: (runId) => runStore.get(runId),
       },
     });
-    await app.listen({ port: config.port, host: config.hostname ?? "127.0.0.1" });
+    await app.listen({ port: config.port, host: "127.0.0.1" });
 
     const { port } = app.server.address() as AddressInfo;
-    const hostname = config.hostname ?? "127.0.0.1";
     return {
-      url: `http://${hostname}:${port}`,
+      url: `http://127.0.0.1:${port}`,
       close: async () => {
         try {
           await app?.close();

@@ -27,8 +27,6 @@ interface LeaseRecord {
   instanceId: string;
   /** 持有进程的操作系统进程号。 */
   pid: number;
-  /** 取得租约的时间，ISO 8601。 */
-  startedAt: string;
 }
 
 /** 已取得的写互斥租约；不释放则其他进程无法写入同一数据目录。 */
@@ -45,10 +43,11 @@ const LEASE_FILE = "writer.lock";
  * 只有确认旧持有进程已失效时才接管；租约不可读、进程仍存活或状态无法判定时一律拒绝，
  * 避免两个写入者同时持有事务边界。
  */
-export function acquireWriterLease(dataDir: string, instanceId: string = randomUUID()): WriterLease {
+export function acquireWriterLease(dataDir: string): WriterLease {
   mkdirSync(dataDir, { recursive: true });
   const file = path.join(dataDir, LEASE_FILE);
-  const record: LeaseRecord = { instanceId, pid: process.pid, startedAt: new Date().toISOString() };
+  const instanceId = randomUUID();
+  const record: LeaseRecord = { instanceId, pid: process.pid };
 
   if (!createExclusive(file, record)) {
     const existing = readRecord(file);

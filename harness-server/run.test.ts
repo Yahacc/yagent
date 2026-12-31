@@ -105,6 +105,9 @@ test("真实模型运行以 UI Message Stream v1 增量呈现并提交成功终�
 
     const runId = String(start.messageId);
     const run = await openRun(service.url, runId);
+    // 运行明细只含已提交事实，新增字段必须有真实消费者。
+    assert.deepEqual(Object.keys(run).sort(), ["checkpoint", "messages", "runId", "status"]);
+    assert.deepEqual(Object.keys(run.messages[0]).sort(), ["messageId", "role", "text"]);
     assert.equal(run.status, "succeeded");
     assert.equal(run.messages.length, 2);
     assert.deepEqual(

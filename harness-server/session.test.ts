@@ -67,6 +67,15 @@ test("创建后立即打开的是同一完整会话", async () => {
     const raw = await response.text();
     assert.equal(response.status, 200);
     assert.deepEqual(JSON.parse(raw), view);
+    // 公开视图只含当前验收需要的事实，新增字段必须有真实消费者。
+    assert.deepEqual(Object.keys(view).sort(), [
+      "checkpoint",
+      "host",
+      "principalRef",
+      "sessionId",
+      "snapshot",
+    ]);
+    assert.deepEqual(Object.keys(view.snapshot).sort(), ["digest", "modelRef"]);
     assert.equal(view.snapshot.digest.length, 64);
     assert.equal(view.host.transcriptSessionId, view.checkpoint.transcriptSessionId);
     assert.equal(view.snapshot.modelRef.id, MODEL.id);
@@ -186,7 +195,7 @@ test("快照装配、宿主初始化、提交失败都不留下可见会话", as
       assert.equal(retried.created, true, `${item.name} 失败后不得留下已提交事实`);
     }
   } finally {
-    store.close();
+    storage.close();
   }
 });
 
@@ -227,7 +236,7 @@ test("响应在提交后丢失时，按原请求回读同一会话", async () =>
     assert.equal(again.body.session.sessionId, replayed.body.session.sessionId);
   } finally {
     await app.close();
-    store.close();
+    storage.close();
   }
 });
 

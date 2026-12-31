@@ -104,7 +104,6 @@ export function acceptRun(
     sessionId,
     requestKey: parsed.requestKey,
     textHash,
-    createdAt: new Date().toISOString(),
   });
   if (result.accepted) {
     return { accepted: { runId, sessionId, snapshot: session.snapshot, text: parsed.text } };
@@ -127,20 +126,18 @@ export async function executeRun(
   try {
     const result = await deps.runtime.startRun(input.snapshot, input.text, onDelta);
     const confirmedAt = result.checkpoint.confirmedAt;
-    const now = new Date().toISOString();
     deps.runs.succeed({
       runId: input.runId,
       sessionId: input.sessionId,
       messages: [
-        { messageId: `${input.runId}-user`, role: "user", text: input.text, createdAt: now },
-        { messageId: input.runId, role: "assistant", text: result.text, createdAt: now },
+        { messageId: `${input.runId}-user`, role: "user", text: input.text },
+        { messageId: input.runId, role: "assistant", text: result.text },
       ],
       checkpoint: result.checkpoint,
       checkpointId: checkpointIdOf(result.checkpoint.transcriptSessionId, confirmedAt),
-      finishedAt: now,
     });
   } catch (error) {
-    deps.runs.fail(input.runId, "RUN_FAILED", new Date().toISOString());
+    deps.runs.fail(input.runId);
     throw error;
   }
 

@@ -5,7 +5,6 @@ import {
   ModelRuntime,
   SessionManager,
   SettingsManager,
-  VERSION,
 } from "@earendil-works/pi-coding-agent";
 import type { Credential } from "@earendil-works/pi-ai";
 import type { Api, Model } from "@earendil-works/pi-ai/compat";
@@ -39,9 +38,7 @@ export async function startSessionHost(snapshot: RuntimeSnapshot): Promise<Start
   const opened = await openHostWithHeader(snapshot);
   return {
     ref: {
-      adapter: `pi-coding-agent@${VERSION}`,
       transcriptSessionId: opened.header.id,
-      transcriptDir: snapshot.transcriptDir,
     },
     // 新建宿主的 transcript 为空，初始检查点即会话起点。
     checkpoint: { transcriptSessionId: opened.header.id, confirmedAt: new Date().toISOString() },

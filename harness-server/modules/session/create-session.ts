@@ -138,16 +138,11 @@ function publicViewOf(prepared: PreparedRun): SessionView {
   return {
     sessionId: prepared.sessionId,
     principalRef: prepared.snapshot.principalRef,
-    status: "open",
-    createdAt: new Date().toISOString(),
     snapshot: {
-      version: 1,
       modelRef: prepared.snapshot.modelRef,
-      systemPrompt: prepared.snapshot.systemPrompt,
       digest: prepared.digest,
     },
     host: {
-      adapter: prepared.host.ref.adapter,
       transcriptSessionId: prepared.host.ref.transcriptSessionId,
     },
     checkpoint: prepared.host.checkpoint,
