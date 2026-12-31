@@ -117,6 +117,7 @@ test("快照装配、宿主初始化、提交失败都不留下可见会话", as
     startRun() {
       return Promise.reject(new Error("snapshot failed"));
     },
+    recheck() {},
   };
 
   let failCommit = true;
@@ -136,9 +137,6 @@ test("快照装配、宿主初始化、提交失败都不留下可见会话", as
           },
           keep() {},
           discard() {},
-          startRun() {
-            return Promise.reject(new Error("host failed"));
-          },
         },
       }),
     },

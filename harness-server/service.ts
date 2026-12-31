@@ -64,7 +64,8 @@ export async function startService(config: ServiceConfig): Promise<RunningServic
       create,
       open: (sessionId) => readSession(store, sessionId),
       runs: {
-        accept: (sessionId, request) => acceptRun({ sessions: store, runs: runStore }, sessionId, request),
+        accept: (sessionId, request) =>
+          acceptRun({ sessions: store, runs: runStore, runtime }, sessionId, request),
         execute: (input, onDelta) => executeRun({ runs: runStore, runtime }, input, onDelta),
         get: (runId) => runStore.get(runId),
       },

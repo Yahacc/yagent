@@ -7,11 +7,24 @@ import {
   type TextRunResult,
 } from "../../../pi-adaptor/host.ts";
 import {
+  assertModelRef,
   buildSnapshot,
+  digestOf,
   sessionRootOf,
   type BuiltSnapshot,
   type RuntimeConfig,
 } from "./build-snapshot.ts";
+
+/** 锁定环境不可用：快照被替换或模型配置失效。 */
+export class RuntimeUnavailableError extends Error {
+  /** 稳定的错误编码，供 HTTP 层映射为 409。 */
+  readonly code = "RUN_ENV_UNAVAILABLE";
+
+  constructor(message: string) {
+    super(message);
+    this.name = "RuntimeUnavailableError";
+  }
+}
 
 /** 已装配并启动的本次运行：快照、摘要与 PI 宿主。 */
 export interface PreparedRun {
@@ -43,6 +56,8 @@ export interface AgentRuntime {
     text: string,
     onDelta: (delta: string) => void,
   ): Promise<TextRunResult>;
+  /** 复核锁定快照仍可启动：版本、内容摘要与模型引用都必须与受理时一致。 */
+  recheck(snapshot: RuntimeSnapshot, expectedDigest: string): void;
 }
 
 /** 由部署配置创建运行环境所有者。 */
@@ -75,6 +90,12 @@ export function createAgentRuntime(config: RuntimeConfig): AgentRuntime {
       onDelta: (delta: string) => void,
     ): Promise<TextRunResult> {
       return runText(snapshot, text, onDelta);
+    },
+    recheck(snapshot: RuntimeSnapshot, expectedDigest: string): void {
+      if (snapshot.version !== 1 || digestOf(snapshot) !== expectedDigest) {
+        throw new RuntimeUnavailableError("锁定运行环境快照与摘要不一致，拒绝启动运行");
+      }
+      assertModelRef(snapshot.modelRef);
     },
   };
 }

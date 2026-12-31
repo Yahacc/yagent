@@ -36,41 +36,32 @@ export interface TextRunResult {
  * 不参与用户全局或项目默认目录发现。
  */
 export async function startSessionHost(snapshot: RuntimeSnapshot): Promise<StartedHost> {
-  const opened = await openHost(snapshot);
-  const header = opened.session.sessionManager.getHeader();
-  if (!header) {
-    opened.dispose();
-    throw new Error("PI 宿主未返回 transcript 会话头，无法登记宿主引用");
-  }
+  const opened = await openHostWithHeader(snapshot);
   return {
     ref: {
       adapter: `pi-coding-agent@${VERSION}`,
-      transcriptSessionId: header.id,
+      transcriptSessionId: opened.header.id,
       transcriptDir: snapshot.transcriptDir,
     },
     // 新建宿主的 transcript 为空，初始检查点即会话起点。
-    checkpoint: { transcriptSessionId: header.id, confirmedAt: new Date().toISOString() },
+    checkpoint: { transcriptSessionId: opened.header.id, confirmedAt: new Date().toISOString() },
     dispose: opened.dispose,
   };
 }
 
 /**
- * 从最近的已确认检查点启动宿主并完成一次文本运行。
+ * 在已锁定的会话目录上启动宿主并完成一次文本运行。
  *
  * 增量通过 `onDelta` 实时交付；凭据只在本次调用内解析为内存凭据，不写入快照、
  * 产品记录或任何磁盘文件。宿主在结算后释放，检查点由调用方在产品事务中确认。
+ * 从既有检查点续跑由 04 议题实现，这里只保证新建宿主上的单次运行。
  */
 export async function runText(
   snapshot: RuntimeSnapshot,
   text: string,
   onDelta: (delta: string) => void,
 ): Promise<TextRunResult> {
-  const opened = await openHost(snapshot);
-  const header = opened.session.sessionManager.getHeader();
-  if (!header) {
-    opened.dispose();
-    throw new Error("PI 宿主未返回 transcript 会话头，无法确认检查点");
-  }
+  const opened = await openHostWithHeader(snapshot);
 
   let streamed = "";
   const unsubscribe = opened.session.subscribe((event) => {
@@ -95,8 +86,24 @@ export async function runText(
   if (!reply) throw new Error("模型未返回可用文本");
   return {
     text: reply,
-    checkpoint: { transcriptSessionId: header.id, confirmedAt: new Date().toISOString() },
+    checkpoint: { transcriptSessionId: opened.header.id, confirmedAt: new Date().toISOString() },
   };
+}
+
+/**
+ * 打开宿主并取 transcript 会话头。
+ *
+ * 会话头缺失说明宿主没有真正建立 transcript：立即释放并失败，避免把无检查点的宿主
+ * 当成可用运行环境。
+ */
+async function openHostWithHeader(snapshot: RuntimeSnapshot) {
+  const opened = await openHost(snapshot);
+  const header = opened.session.sessionManager.getHeader();
+  if (!header) {
+    opened.dispose();
+    throw new Error("PI 宿主未返回 transcript 会话头，无法确认检查点");
+  }
+  return { ...opened, header };
 }
 
 /** 内部已打开的宿主：PI 会话与释放入口。 */

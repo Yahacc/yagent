@@ -37,14 +37,20 @@ async function createSession(baseUrl: string, requestKey: string): Promise<strin
   return body.session.sessionId;
 }
 
-/** 解析 UI Message Stream v1 的 SSE 片段。 */
-async function readUiStream(response: Response): Promise<Array<Record<string, unknown>>> {
+/**
+ * 逐个交付 UI Message Stream v1 片段。
+ *
+ * `[DONE]` 是协议终止帧而不是片段，遇到即结束，不交给回调。
+ */
+async function readUiParts(
+  response: Response,
+  onPart: (part: Record<string, unknown>) => void | Promise<void>,
+): Promise<void> {
   assert.equal(response.headers.get("x-vercel-ai-ui-message-stream"), "v1");
   const reader = response.body?.getReader();
   assert.ok(reader);
   const decoder = new TextDecoder();
   let buffer = "";
-  const parts: Array<Record<string, unknown>> = [];
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
@@ -54,9 +60,19 @@ async function readUiStream(response: Response): Promise<Array<Record<string, un
     for (const frame of frames) {
       const line = frame.trim();
       if (!line.startsWith("data:")) continue;
-      parts.push(JSON.parse(line.slice(5).trim()) as Record<string, unknown>);
+      const payload = line.slice(5).trim();
+      if (payload === "[DONE]") return;
+      await onPart(JSON.parse(payload) as Record<string, unknown>);
     }
   }
+}
+
+/** 收集全部片段，供只关心最终序列的用例使用。 */
+async function readUiStream(response: Response): Promise<Array<Record<string, unknown>>> {
+  const parts: Array<Record<string, unknown>> = [];
+  await readUiParts(response, (part) => {
+    parts.push(part);
+  });
   return parts;
 }
 
@@ -87,10 +103,18 @@ test("真实模型运行以 UI Message Stream v1 增量呈现并提交成功终�
     assert.ok(text.trim().length > 0);
     assert.equal(parts.at(-1)?.type, "finish");
 
-    const run = await openRun(service.url, String(start.messageId));
+    const runId = String(start.messageId);
+    const run = await openRun(service.url, runId);
     assert.equal(run.status, "succeeded");
-    assert.equal(run.messages.length, 1);
-    assert.equal(run.messages[0].text, text);
+    assert.equal(run.messages.length, 2);
+    assert.deepEqual(
+      run.messages.map((message) => message.role),
+      ["user", "assistant"],
+    );
+    assert.equal(run.messages[0].text, "只回复两个字：收到");
+    assert.equal(run.messages[1].text, text);
+    // 流中声明的是助手消息标识，必须与已提交的助手消息一致。
+    assert.equal(run.messages[1].messageId, runId);
     assert.match(run.checkpoint?.checkpointId ?? "", /^[0-9a-f]{16}$/);
 
     const raw = JSON.stringify(run);
@@ -105,6 +129,14 @@ test("真实模型运行以 UI Message Stream v1 增量呈现并提交成功终�
     });
     assert.equal(replayed.status, 200);
     assert.equal((await replayed.json() as RunView).runId, run.runId);
+
+    const conflicting = await fetch(`${service.url}/api/sessions/${sessionId}/runs`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ requestKey: "r-1", text: "换了正文" }),
+    });
+    assert.equal(conflicting.status, 409);
+    assert.equal(((await conflicting.json()) as { error: string }).error, "RUN_REQUEST_CONFLICT");
   } finally {
     await service.close();
   }
@@ -152,28 +184,15 @@ test("运行结算前消息与检查点不可见，结算后同一次可见", { 
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ requestKey: "r-3", text: "数到三，用顿号分隔" }),
     });
-    const reader = response.body?.getReader();
-    assert.ok(reader);
-    const decoder = new TextDecoder();
-    let buffer = "";
     let runId = "";
     let observedRunning: RunView | undefined;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const frames = buffer.split("\n\n");
-      buffer = frames.pop() ?? "";
-      for (const frame of frames) {
-        const line = frame.trim();
-        if (!line.startsWith("data:")) continue;
-        const part = JSON.parse(line.slice(5).trim()) as { type: string; messageId?: string };
-        if (part.type === "start" && part.messageId) {
-          runId = part.messageId;
-          observedRunning = await openRun(service.url, runId);
-        }
+    await readUiParts(response, async (part) => {
+      // 收到消息开始即可观察结算前的运行状态，此时产品消息必须还不可见。
+      if (part.type === "start" && typeof part.messageId === "string") {
+        runId = part.messageId;
+        observedRunning = await openRun(service.url, runId);
       }
-    }
+    });
 
     assert.ok(observedRunning);
     assert.equal(observedRunning.status, "running");
@@ -182,7 +201,7 @@ test("运行结算前消息与检查点不可见，结算后同一次可见", { 
 
     const settled = await openRun(service.url, runId);
     assert.equal(settled.status, "succeeded");
-    assert.equal(settled.messages.length, 1);
+    assert.equal(settled.messages.length, 2);
     assert.ok(settled.checkpoint);
   } finally {
     await service.close();
@@ -200,26 +219,19 @@ test("同一会话第二条运行被活动门闩拒绝", { skip }, async () => {
       body: JSON.stringify({ requestKey: "r-4a", text: "写一句十来个字的话" }),
     });
 
-    // 首个运行受理后即可观察门闩；轮询运行明细直到出现 running。
+    // 收到消息开始即表示首个运行已受理、门闩已占；此时才提交第二条。
     let runId = "";
-    const reader = first.body?.getReader();
-    assert.ok(reader);
-    const decoder = new TextDecoder();
-    let buffer = "";
-    while (!runId) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const frames = buffer.split("\n\n");
-      buffer = frames.pop() ?? "";
-      for (const frame of frames) {
-        const line = frame.trim();
-        if (!line.startsWith("data:")) continue;
-        const part = JSON.parse(line.slice(5).trim()) as { type: string; messageId?: string };
-        if (part.type === "start" && part.messageId) runId = part.messageId;
+    let markStarted = (): void => {};
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    const streamed = readUiParts(first, (part) => {
+      if (part.type === "start" && typeof part.messageId === "string") {
+        runId = part.messageId;
+        markStarted();
       }
-    }
-    assert.ok(runId);
+    });
+    await started;
 
     const second = await fetch(`${service.url}/api/sessions/${sessionId}/runs`, {
       method: "POST",
@@ -231,9 +243,8 @@ test("同一会话第二条运行被活动门闩拒绝", { skip }, async () => {
     assert.equal(conflict.error, "RUN_IN_PROGRESS");
     assert.match(conflict.message, /r-4b|活动运行/);
 
-    while (!(await reader.read()).done) {
-      // 等待首个运行结束，确保门闩释放。
-    }
+    // 等首个运行结算，确保门闩释放。
+    await streamed;
     const settled = await openRun(service.url, runId);
     assert.equal(settled.status, "succeeded");
   } finally {

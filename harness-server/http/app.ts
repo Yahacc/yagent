@@ -3,7 +3,7 @@ import type { FastifyInstance } from "fastify";
 import type { CreateSessionResult, SessionView } from "../../contracts/session.ts";
 import type { RunView } from "../../contracts/run.ts";
 import { openUiStream } from "../stream/ui-message-stream.ts";
-import type { AcceptedRun, RunExecution } from "../modules/session/run-lifecycle.ts";
+import type { AcceptOutcome, AcceptedRun } from "../modules/session/run-lifecycle.ts";
 
 /** HTTP 层依赖：只表达业务入口，不引用存储或 SDK 对象。 */
 export interface HttpDeps {
@@ -13,10 +13,10 @@ export interface HttpDeps {
   open(sessionId: string): SessionView;
   /** 运行用例：受理、执行与明细查询。 */
   runs: {
-    /** 受理运行或回读同请求运行。 */
-    accept(sessionId: string, request: unknown): AcceptedRun;
+    /** 受理运行或回读同请求运行；新建后才需要执行。 */
+    accept(sessionId: string, request: unknown): AcceptOutcome;
     /** 执行已受理运行并结算。 */
-    execute(input: RunExecution, onDelta: (delta: string) => void): Promise<RunView>;
+    execute(input: AcceptedRun, onDelta: (delta: string) => void): Promise<RunView>;
     /** 读取运行公开明细。 */
     get(runId: string): RunView | null;
   };
@@ -29,6 +29,7 @@ const STATUS_BY_CODE: Record<string, number> = {
   NOT_FOUND: 404,
   WRITER_LEASE: 503,
   RUN_IN_PROGRESS: 409,
+  RUN_REQUEST_CONFLICT: 409,
   RUN_ENV_UNAVAILABLE: 409,
 };
 
@@ -51,18 +52,16 @@ export function createHttpApp(deps: HttpDeps): FastifyInstance {
     if ("existing" in accepted) return reply.status(200).send(accepted.existing);
 
     // 受理成功后转为流式响应：错误已在受理阶段以普通 JSON 返回。
+    const run = accepted.accepted;
     reply.hijack();
-    const stream = openUiStream(reply.raw, accepted.runId);
-    stream.start(accepted.runId);
+    const stream = openUiStream(reply.raw, run.runId);
+    stream.start(run.runId);
     try {
-      await deps.runs.execute(
-        { ...accepted, sessionId: request.params.id },
-        (delta) => stream.delta(delta),
-      );
+      await deps.runs.execute(run, (delta) => stream.delta(delta));
       stream.finish();
-    } catch (error) {
-      // 流内错误只回稳定编码，不回内部消息。
-      stream.error((error as { code?: string }).code ?? "RUN_FAILED");
+    } catch {
+      // 流内错误只回本服务自己的终态编码，不透出 SDK 或系统错误码。
+      stream.error("RUN_FAILED");
     }
   });
 

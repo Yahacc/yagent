@@ -7,6 +7,7 @@ import type {
 import { digestOf } from "../agent-runtime/build-snapshot.ts";
 import type { AgentRuntime, PreparedRun } from "../agent-runtime/runtime.ts";
 import type { SessionStore, StoredSession } from "../../storage/session-store.ts";
+import { normalizeRequestKey, REQUEST_KEY_MAX } from "./request-key.ts";
 
 /** 请求不合法：缺少稳定请求标识或字段超限。 */
 export class InvalidRequestError extends Error {
@@ -45,11 +46,9 @@ export class SnapshotMismatchError extends Error {
 export interface CreateSessionDeps {
   /** 会话事实的唯一权威存储。 */
   store: Pick<SessionStore, "insertIfAbsent" | "findByRequestKey" | "get">;
-  /** 运行环境所有者：装配快照并驱动 PI 宿主。 */
-  runtime: AgentRuntime;
+  /** 运行环境所有者：会话创建只用到装配、保留与丢弃。 */
+  runtime: Pick<AgentRuntime, "prepare" | "keep" | "discard">;
 }
-
-const REQUEST_KEY_MAX = 200;
 
 /**
  * 创建会话入口。
@@ -160,12 +159,8 @@ function parseRequestKey(request: unknown): string {
   if (request === null || typeof request !== "object") {
     throw new InvalidRequestError("请求体必须是包含 requestKey 的对象");
   }
-  const raw = (request as Partial<CreateSessionRequest>).requestKey;
-  if (typeof raw !== "string") {
-    throw new InvalidRequestError("requestKey 必须是字符串");
-  }
-  const requestKey = raw.trim();
-  if (!requestKey || requestKey.length > REQUEST_KEY_MAX) {
+  const requestKey = normalizeRequestKey((request as Partial<CreateSessionRequest>).requestKey);
+  if (!requestKey) {
     throw new InvalidRequestError(`requestKey 必填且不超过 ${REQUEST_KEY_MAX} 个字符`);
   }
   return requestKey;
