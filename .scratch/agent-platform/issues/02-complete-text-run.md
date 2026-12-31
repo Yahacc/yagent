@@ -1,6 +1,6 @@
 # 02: 完成一次文本运行
 
-**What to build:** 用户在已打开的默认会话提交文本，经运行环境复核与原子受理后由 PI 真实调用模型；公开流按 UI Message Stream v1 交付增量，成功时产品消息、成功终态与已确认检查点在同一事务提交；用户可按运行标识读取明细并核对同一次事实，明细不含 PI SDK 对象、transcript 与内部路径。约束见[总体设计](../../../docs/01-总体设计.md)的任务运行主线、业务约束与关键跨模块契约。
+**What to build:** 在 01 交付的默认会话上打通第一次文本运行：公开入口受理后由 PI 真实调用模型，增量按 UI Message Stream v1 交付，成功结果一次事务结算，并提供运行明细回读。约束见[总体设计](../../../docs/01-总体设计.md)的任务运行主线、业务约束与关键跨模块契约。
 
 **Blocked by:** [01 创建并打开默认会话](./01-create-default-session.md) 交付的可打开会话、锁定快照、宿主引用、初始检查点与单写互斥启动路径（已验收，提交 `453c06a`）。
 
@@ -18,7 +18,7 @@
 
 **交付记录**
 
-- **自验** 通过（提交 `626da13`）。`node --env-file=.env --test harness-server/run.test.ts` 4/4 通过（真实模型增量与成功终态、环境复核拒绝、结算前后可见性、活动门闩）；`node --test harness-server/session.test.ts` 8/8 通过；`node node_modules/typescript/bin/tsc --noEmit` 通过。对应验收条件：①真实模型 1.07s 返回 `text-delta` 序列，末段为 `finish`，明细 `succeeded` 且消息正文与增量拼接一致；②快照摘要被篡改后 POST 运行返回 409 `RUN_ENV_UNAVAILABLE`，未创建运行；③收到 `start` 后立即查询，明细为 `running`、消息为空、无检查点，`finish` 后同一明细出现消息与检查点；④明细 JSON 不含数据目录、`transcript`、`workspaceDir`，检查点为 16 位公开标识；⑤第二条运行返回 409 `RUN_IN_PROGRESS`，第一条仍以 `succeeded` 结算。未执行项：未覆盖跨运行检查点续跑（属 04）、停止与失败终态细化（属后续议题）。
-- **独立评审** 未执行（本轮结束后按 code-review 双轴执行）。
-- **集成验收** 未执行。
-- **交付标识** `626da13`。
+- **自验** 通过（提交 `2c8687f`）。`node --env-file=.env --test harness-server/run.test.ts` 4/4 通过（真实模型增量与成功终态、同请求换正文冲突、环境复核拒绝、结算前后可见性、活动门闩）；`node --test harness-server/session.test.ts` 8/8 通过；`node node_modules/typescript/bin/tsc --noEmit` 通过。对应验收条件：①真实模型约 1s 返回 `text-delta` 序列，末段为 `finish` 并随后收到 `[DONE]`，明细 `succeeded`，消息依次为用户输入与助手回复且助手正文等于增量拼接；②快照摘要被篡改后 POST 运行返回 409 `RUN_ENV_UNAVAILABLE`，未创建运行；③收到 `start` 后立即查询，明细为 `running`、消息为空、无检查点，流结束后同一明细出现两条消息与检查点；④明细 JSON 不含数据目录、`transcript`、`workspaceDir`，检查点为 16 位公开标识；⑤第二条运行返回 409 `RUN_IN_PROGRESS`，第一条仍以 `succeeded` 结算；另验证同 `requestKey` 换正文返回 409 `RUN_REQUEST_CONFLICT`，且 `start.messageId` 与已提交助手消息标识一致。未执行项：跨运行检查点续跑（属 04）、失败终态细化与停止（属 05 及后续）、跨进程去重（属 11）。
+- **独立评审** 已执行（未参与实现的两个评审方，Standards 与 Spec 双轴）。阻断项已修复：受理前环境复核不在 `agent-runtime`（新增 `AgentRuntime.recheck` 与 `RuntimeUnavailableError`，复核版本、摘要与模型引用）、用户输入未作为产品消息持久化（`run_messages` 支持 user/assistant，成功事务同写两条）、同 `requestKey` 换正文静默返回旧运行（加 `text_hash` 与 409 `RUN_REQUEST_CONFLICT`，回读先于复核）、流中 `start.messageId` 与产品消息标识不一致（助手消息标识直接用运行标识）、`failed/errorCode` 越出本票范围（公开明细不暴露失败细化，CHECK 只保留本服务编码，流内错误只回 `RUN_FAILED`）、UI Message Stream v1 缺 `[DONE]` 终止帧与 `x-accel-buffering: no`（已补）。同时修复：数据类型与片段字段缺中文注释、`run-store` 匿名类型未命名、请求标识解析在会话与运行各写一份（抽 `request-key.ts`）、宿主会话头读取重复（抽公共入口）、`runText` 注释谎称从检查点续跑（改为实际行为）、测试内三份 SSE 解析重复（抽公共读取器）、会话创建依赖收窄为 `prepare/keep/discard`。遗留（不在本票范围）：`03`–`51` 未按新模板校正且多数超 1200 字。
+- **集成验收** 未执行；本票只有单进程内 `http → session → agent-runtime → pi-adaptor` 链路，尚无相邻能力的跨模块集成。需未参与实现的一方复核流协议终止帧、成功事务的消息/终态/检查点一致性，及失败路径不泄露内部信息。
+- **交付标识** `2c8687f`。
