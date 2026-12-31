@@ -9,7 +9,7 @@
   "scripts": {
     "check": "tsc --noEmit",
     "build": "pnpm check && vite build",
-    "test": "node --test \"harness-server/**/*.test.ts\" \"pi-adaptor/**/*.test.ts\"",
+    "test": "node --test \"harness-server/**/*.test.ts\" \"harness-web/**/*.test.ts\" \"pi-adaptor/**/*.test.ts\"",
     "start": "node --env-file-if-exists=.env harness-server/main.ts",
     "dev": "node --env-file-if-exists=.env --watch harness-server/main.ts",
     "dev:web": "vite --host 127.0.0.1"
